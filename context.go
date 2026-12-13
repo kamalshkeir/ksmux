@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -129,12 +130,30 @@ func (c *Context) Text(body string) {
 	lg.CheckError(err)
 }
 
+func isSecureRequest(r *http.Request) bool {
+	if COOKIES_SECURE {
+		return true
+	}
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" {
+		if idx := strings.IndexByte(proto, ','); idx != -1 {
+			proto = proto[:idx]
+		}
+		if strings.EqualFold(strings.TrimSpace(proto), "https") {
+			return true
+		}
+	}
+	return false
+}
+
 // SetCookie set cookie given key and value
 func (c *Context) SetCookie(key, value string, maxAge ...time.Duration) {
-	secure := COOKIES_SECURE
-	if !secure && c.Request != nil && c.Request.TLS != nil {
-		secure = true
-	}
+	secure := isSecureRequest(c.Request)
 	sameSite := COOKIES_SameSite
 	if firstRouter != nil && firstRouter.state.corsEnabled && secure {
 		sameSite = http.SameSiteNoneMode
@@ -178,14 +197,19 @@ func (c *Context) GetCookie(key string) (string, error) {
 
 // DeleteCookie delete cookie with specific key
 func (c *Context) DeleteCookie(key string) {
+	secure := isSecureRequest(c.Request)
+	sameSite := COOKIES_SameSite
+	if firstRouter != nil && firstRouter.state.corsEnabled && secure {
+		sameSite = http.SameSiteNoneMode
+	}
 	http.SetCookie(c.ResponseWriter, &http.Cookie{
 		Name:     key,
 		Value:    "",
 		Path:     "/",
-		Expires:  time.Now(),
+		Expires:  time.Unix(0, 0),
 		HttpOnly: COOKIES_HttpOnly,
-		SameSite: COOKIES_SameSite,
-		Secure:   COOKIES_SECURE,
+		SameSite: sameSite,
+		Secure:   secure,
 		MaxAge:   -1,
 	})
 }

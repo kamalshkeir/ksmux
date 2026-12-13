@@ -11,14 +11,9 @@ import (
 	"github.com/kamalshkeir/lg"
 )
 
-func proxyHandler(req *http.Request, resp http.ResponseWriter, proxy *httputil.ReverseProxy, url *url.URL) {
-	originalHost := req.Host
-	originalScheme := "http"
-	if req.TLS != nil {
-		originalScheme = "https"
-	}
-
-	transport := &http.Transport{
+func newConfiguredProxy(urll *url.URL) *httputil.ReverseProxy {
+	proxy := httputil.NewSingleHostReverseProxy(urll)
+	proxy.Transport = &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
 			Timeout:   30 * time.Second,
@@ -31,62 +26,51 @@ func proxyHandler(req *http.Request, resp http.ResponseWriter, proxy *httputil.R
 		ResponseHeaderTimeout: 30 * time.Second,
 	}
 
-	proxy.Transport = transport
-
 	proxy.Director = func(r *http.Request) {
-		r.URL.Host = url.Host
-		r.URL.Scheme = url.Scheme
+		originalHost := r.Host
+		originalScheme := r.Header.Get("X-Forwarded-Proto")
+		if originalScheme == "" {
+			if r.TLS != nil {
+				originalScheme = "https"
+			} else {
+				originalScheme = "http"
+			}
+		}
+
+		r.URL.Host = urll.Host
+		r.URL.Scheme = urll.Scheme
 
 		r.URL.Path = strings.TrimPrefix(r.URL.Path, "/*path")
 		if r.URL.Path == "" {
 			r.URL.Path = "/"
 		}
 
-		r.Host = url.Host
+		r.Host = urll.Host
 		r.Header.Set("X-Forwarded-Host", originalHost)
 		r.Header.Set("X-Forwarded-Proto", originalScheme)
-		r.Header.Set("X-Real-IP", req.RemoteAddr)
-		r.Header.Set("X-Forwarded-For", req.RemoteAddr)
-
-		for k, v := range req.Header {
-			r.Header[k] = v
+		if r.Header.Get("X-Real-IP") == "" {
+			if ip, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+				r.Header.Set("X-Real-IP", ip)
+			} else {
+				r.Header.Set("X-Real-IP", r.RemoteAddr)
+			}
 		}
 	}
 
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("X-XSS-Protection", "1; mode=block")
-
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS, PATCH, HEAD")
-		w.Header().Set("Access-Control-Allow-Headers", "*")
-		w.Header().Set("Access-Control-Expose-Headers", "*")
-		w.Header().Set("Access-Control-Allow-Credentials", "true")
-
 		http.Error(w, "Proxy Error", http.StatusBadGateway)
 	}
 
 	proxy.ModifyResponse = func(r *http.Response) error {
-		r.Header.Set("X-Content-Type-Options", "nosniff")
-		r.Header.Set("X-Frame-Options", "DENY")
-		r.Header.Set("X-XSS-Protection", "1; mode=block")
-
+		if r.Header.Get("X-Content-Type-Options") == "" {
+			r.Header.Set("X-Content-Type-Options", "nosniff")
+		}
 		r.Header.Set("X-Proxied-By", "KSMUX")
-
-		r.Header.Set("Access-Control-Allow-Origin", "*")
-		r.Header.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS, PATCH, HEAD")
-		r.Header.Set("Access-Control-Allow-Headers", "*")
-		r.Header.Set("Access-Control-Expose-Headers", "*")
-		r.Header.Set("Access-Control-Allow-Credentials", "true")
-
-		r.Header.Set("Cache-Control", "public, max-age=31536000")
-		r.Header.Set("Vary", "Accept-Encoding")
-
 		return nil
 	}
 
-	proxy.ServeHTTP(resp, req)
+	return proxy
 }
 
 func proxyMid(router *Router) func(http.Handler) http.Handler {
@@ -150,17 +134,19 @@ func (router *Router) ReverseProxy(host, toURL string) (newRouter *Router) {
 		host = host[:in]
 		lg.WarnC("Port is ignored in host")
 	}
-	proxy := httputil.NewSingleHostReverseProxy(urll)
+	proxy := newConfiguredProxy(urll)
 	// Appended last on purpose: Handler() wraps in reverse order, so the last
 	// registered middleware is the innermost one. proxyMid short-circuits on a
 	// matching Host, so it has to sit closest to the router for the global
 	// middlewares to still run on proxied hosts.
-	router.middlewares = append(router.middlewares, proxyMid(router))
+	if router.proxies.Len() == 0 {
+		router.middlewares = append(router.middlewares, proxyMid(router))
+	}
 	newRouter = New()
 	_ = router.proxies.Set(host, newRouter)
 
 	handler := func(c *Context) {
-		proxyHandler(c.Request, c.ResponseWriter, proxy, urll)
+		proxy.ServeHTTP(c.ResponseWriter, c.Request)
 	}
 
 	newRouter.Get("/", handler)
