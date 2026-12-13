@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/kamalshkeir/ksmux"
@@ -899,7 +900,7 @@ func (client *Client) Shutdown() error {
 
 func (client *Client) Run() {
 	interrupt := make(chan os.Signal, 1)
-	signal.Notify(interrupt, os.Interrupt)
+	signal.Notify(interrupt, os.Interrupt, syscall.SIGTERM)
 	for {
 		select {
 		case <-client.Done:

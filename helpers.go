@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -428,7 +429,7 @@ func (router *Router) OnShutdown(fn func() error) {
 
 func Graceful(f func() error) error {
 	s := make(chan os.Signal, 1)
-	signal.Notify(s, os.Interrupt)
+	signal.Notify(s, os.Interrupt, syscall.SIGTERM)
 	<-s
 	return f()
 }

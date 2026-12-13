@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/kamalshkeir/kmap"
@@ -292,7 +293,7 @@ func (router *Router) Run() {
 	lg.Printfs("mgrunning on http://%s\n", router.Config.Address)
 
 	// Wait for interrupt signal
-	signal.Notify(router.sig, os.Interrupt)
+	signal.Notify(router.sig, os.Interrupt, syscall.SIGTERM)
 	<-router.sig
 
 	// Create a deadline for shutdown
@@ -352,7 +353,7 @@ func (router *Router) RunTLS() {
 	}
 
 	// Wait for interrupt signal
-	signal.Notify(router.sig, os.Interrupt)
+	signal.Notify(router.sig, os.Interrupt, syscall.SIGTERM)
 	<-router.sig
 
 	// Create a deadline for shutdown
@@ -443,7 +444,7 @@ func (router *Router) RunAutoTLS() {
 	}
 
 	// Wait for interrupt signal
-	signal.Notify(router.sig, os.Interrupt)
+	signal.Notify(router.sig, os.Interrupt, syscall.SIGTERM)
 	<-router.sig
 
 	// Create a deadline for shutdown
