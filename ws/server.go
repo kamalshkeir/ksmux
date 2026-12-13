@@ -85,7 +85,8 @@ func (u *Upgrader) returnError(w http.ResponseWriter, r *http.Request, status in
 	return nil, err
 }
 
-// checkSameOrigin returns true if the origin is not set or is equal to the request host.
+// checkSameOrigin returns true if the origin is not set or is equal to the request host
+// (or X-Forwarded-Host when behind a reverse proxy).
 func checkSameOrigin(r *http.Request) bool {
 	origin := r.Header["Origin"]
 	if len(origin) == 0 {
@@ -95,7 +96,18 @@ func checkSameOrigin(r *http.Request) bool {
 	if err != nil {
 		return false
 	}
-	return equalASCIIFold(u.Host, r.Host)
+	if equalASCIIFold(u.Host, r.Host) {
+		return true
+	}
+	if fwdHost := r.Header.Get("X-Forwarded-Host"); fwdHost != "" {
+		if idx := strings.IndexByte(fwdHost, ','); idx != -1 {
+			fwdHost = fwdHost[:idx]
+		}
+		if equalASCIIFold(u.Host, strings.TrimSpace(fwdHost)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (u *Upgrader) selectSubprotocol(r *http.Request, responseHeader http.Header) string {
