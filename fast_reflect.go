@@ -51,20 +51,27 @@ type fieldCacheEntry struct {
 	ft     *fastType
 }
 
-// fastVal holds either direct memory access (ft + ptr, zero alloc) or a boxed
-// Go value (raw) for maps, interfaces, or direct-iface single-pointer structs.
+// fastVal holds either direct memory access (ft + ptr, zero alloc), an inline
+// scalar (isInt/intVal), or a boxed Go value (raw) for maps, interfaces, or
+// direct-iface single-pointer structs.
 type fastVal struct {
-	ft  *fastType
-	ptr unsafe.Pointer
-	raw any
+	ft     *fastType
+	ptr    unsafe.Pointer
+	raw    any
+	intVal int64
+	isInt  bool
+}
+
+func fastIntVal(n int64) fastVal {
+	return fastVal{intVal: n, isInt: true}
 }
 
 var (
-	fastTypeMu     sync.Mutex
-	fastTypeCache  atomic.Pointer[map[uintptr]*fastType]
-	typeHTML       = reflect.TypeOf(template.HTML(""))
-	typeStringer   = reflect.TypeOf((*fmt.Stringer)(nil)).Elem()
-	typeMapStrAny  = reflect.TypeOf(map[string]any(nil))
+	fastTypeMu    sync.Mutex
+	fastTypeCache atomic.Pointer[map[uintptr]*fastType]
+	typeHTML      = reflect.TypeOf(template.HTML(""))
+	typeStringer  = reflect.TypeOf((*fmt.Stringer)(nil)).Elem()
+	typeMapStrAny = reflect.TypeOf(map[string]any(nil))
 )
 
 func init() {
@@ -220,11 +227,10 @@ func unpackFastVal(v any) fastVal {
 	}
 }
 
-func (fv fastVal) isZero() bool {
-	return fv.ft == nil && fv.raw == nil
-}
-
 func (fv fastVal) toAny() any {
+	if fv.isInt {
+		return int(fv.intVal)
+	}
 	if fv.raw != nil {
 		return fv.raw
 	}
@@ -384,6 +390,9 @@ func (fv fastVal) lookupFieldReflect(name string) (fastVal, bool) {
 }
 
 func (fv fastVal) isTruthy() bool {
+	if fv.isInt {
+		return fv.intVal != 0
+	}
 	if fv.ft == nil {
 		return false
 	}
@@ -513,6 +522,9 @@ func (fv fastVal) fastLen() (int, bool) {
 // appendFastVal formats fv into dst with optional HTML escaping. Zero allocations
 // for strings, ints, uints, floats, bools, and template.HTML.
 func appendFastVal(dst []byte, fv fastVal, escapeHTML bool) []byte {
+	if fv.isInt {
+		return strconv.AppendInt(dst, fv.intVal, 10)
+	}
 	if fv.ft == nil {
 		return dst
 	}
@@ -622,6 +634,128 @@ func appendEscapedHTML(dst []byte, s string) []byte {
 			esc = "&#34;"
 		case '\'':
 			esc = "&#39;"
+		default:
+			continue
+		}
+		dst = append(dst, s[last:i]...)
+		dst = append(dst, esc...)
+		last = i + 1
+	}
+	if last == 0 {
+		return append(dst, s...)
+	}
+	return append(dst, s[last:]...)
+}
+
+// appendEscapedURLAttr filters unsafe URL schemes (matching html/template's
+// #ZgotmplZ sentinel for non-safe schemes like javascript:, vbscript:, data:)
+// and HTML-escapes the value.
+func appendEscapedURLAttr(dst []byte, s string, checkScheme bool) []byte {
+	if checkScheme && !isSafeURLValue(s) {
+		return append(dst, "#ZgotmplZ"...)
+	}
+	return appendEscapedHTML(dst, s)
+}
+
+func isSafeURLValue(s string) bool {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+		i++
+	}
+	rest := s[i:]
+	colon := -1
+	for j := 0; j < len(rest); j++ {
+		c := rest[j]
+		if c == ':' {
+			colon = j
+			break
+		}
+		if c == '/' || c == '?' || c == '#' {
+			return true
+		}
+	}
+	if colon < 0 {
+		return true
+	}
+	scheme := rest[:colon]
+	switch len(scheme) {
+	case 3:
+		return (scheme[0]|0x20) == 't' && (scheme[1]|0x20) == 'e' && (scheme[2]|0x20) == 'l'
+	case 4:
+		return (scheme[0]|0x20) == 'h' && (scheme[1]|0x20) == 't' && (scheme[2]|0x20) == 't' && (scheme[3]|0x20) == 'p'
+	case 5:
+		return (scheme[0]|0x20) == 'h' && (scheme[1]|0x20) == 't' && (scheme[2]|0x20) == 't' && (scheme[3]|0x20) == 'p' && (scheme[4]|0x20) == 's'
+	case 6:
+		return (scheme[0]|0x20) == 'm' && (scheme[1]|0x20) == 'a' && (scheme[2]|0x20) == 'i' && (scheme[3]|0x20) == 'l' && (scheme[4]|0x20) == 't' && (scheme[5]|0x20) == 'o'
+	default:
+		return false
+	}
+}
+
+// appendEscapedJSString escapes a string for safe embedding inside a quoted
+// JavaScript string literal within a <script> block.
+func appendEscapedJSString(dst []byte, s string) []byte {
+	return appendEscapedJS(dst, s, false)
+}
+
+// appendEscapedJSAttrString escapes a string for safe embedding inside a quoted
+// JavaScript string literal within an HTML event handler attribute (e.g.
+// onerror="this.src='{{.URL}}'"). Quotes are unicode-escaped (\u0022, \u0027)
+// so neither the JS parser nor the outer HTML attribute parser can break out.
+func appendEscapedJSAttrString(dst []byte, s string) []byte {
+	return appendEscapedJS(dst, s, true)
+}
+
+func appendEscapedJS(dst []byte, s string, unicodeQuotes bool) []byte {
+	last := 0
+	for i := 0; i < len(s); i++ {
+		var esc string
+		switch s[i] {
+		case '\\':
+			esc = `\\`
+		case '"':
+			if unicodeQuotes {
+				esc = `\u0022`
+			} else {
+				esc = `\"`
+			}
+		case '\'':
+			if unicodeQuotes {
+				esc = `\u0027`
+			} else {
+				esc = `\'`
+			}
+		case '\n':
+			esc = `\n`
+		case '\r':
+			esc = `\r`
+		case '\t':
+			esc = `\t`
+		case '<':
+			esc = `\u003c`
+		case '>':
+			esc = `\u003e`
+		case '&':
+			esc = `\u0026`
+		case '/':
+			esc = `\/`
+		case 0:
+			esc = `\x00`
+		case 0xe2:
+			// UTF-8 encoding of U+2028 (E2 80 A8) and U+2029 (E2 80 A9).
+			if i+2 < len(s) && s[i+1] == 0x80 && (s[i+2] == 0xa8 || s[i+2] == 0xa9) {
+				if s[i+2] == 0xa8 {
+					esc = `\u2028`
+				} else {
+					esc = `\u2029`
+				}
+				dst = append(dst, s[last:i]...)
+				dst = append(dst, esc...)
+				i += 2
+				last = i + 1
+				continue
+			}
+			continue
 		default:
 			continue
 		}

@@ -5,8 +5,10 @@ import (
 	"html/template"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type ftUser struct {
@@ -169,42 +171,173 @@ func TestFastTemplateParity(t *testing.T) {
 			"User": nil,
 		})
 	})
+
+	t.Run("pipes_and_builtin_formatters", func(t *testing.T) {
+		now := time.Date(2026, 12, 20, 14, 30, 0, 0, time.UTC)
+		src := `<div>{{.Title | slug}}|{{.Raw | safe}}|{{date .At}}|{{jsTime .At}}|{{truncate .Long 5}}|{{.Items | len}}|{{.Items | len | add 1}}</div>`
+		assertFastMatchesHTML(t, "pipes_formatters", src, map[string]any{
+			"Title": "Hello World Go",
+			"Raw":   "<em>hi</em>",
+			"At":    now,
+			"Long":  "abcdefghij",
+			"Items": items,
+		})
+	})
+
+	t.Run("range_var_decls_and_shadowing", func(t *testing.T) {
+		src := `<ul>{{range $i, $it := .Items}}<li data-i="{{$i}}">{{$it.Name}}{{range $j, $t := $it.Tags}}[{{$j}}:{{$t}}]{{end}}</li>{{end}}</ul>`
+		assertFastMatchesHTML(t, "range_decls", src, map[string]any{
+			"Items": items,
+		})
+
+		srcShadow := `{{range $i, $it := .Items}}[{{$i}}{{range $i, $t := $it.Tags}}:{{$i}}={{$t}}{{end}}:{{$i}}]{{end}}`
+		assertFastMatchesHTML(t, "range_shadow", srcShadow, map[string]any{
+			"Items": items,
+		})
+	})
+
+	t.Run("custom_funcmap_and_pipe", func(t *testing.T) {
+		prev := functions["testAddOne"]
+		functions["testAddOne"] = func(n int) int { return n + 1 }
+		defer func() {
+			if prev == nil {
+				delete(functions, "testAddOne")
+			} else {
+				functions["testAddOne"] = prev
+			}
+		}()
+
+		src := `<ul>{{range $i, $it := .Items}}<li>{{$i | testAddOne}}. {{$it.Name}}</li>{{end}}</ul>`
+		assertFastMatchesHTML(t, "custom_func_pipe", src, map[string]any{
+			"Items": items,
+		})
+	})
+
+	t.Run("safe_url_attributes", func(t *testing.T) {
+		src := `<link rel="stylesheet" href="{{.Base}}/main.css"><script src="{{.Base}}/app.js"></script><a href="{{.Safe}}">ok</a><a href="{{.Bad}}">bad</a><a href="/post/{{.Slug}}">post</a>`
+		assertFastMatchesHTML(t, "url_attrs", src, map[string]any{
+			"Base": "/static",
+			"Safe": "https://example.com?a=1&b=2",
+			"Bad":  "javascript:alert(1)",
+			"Slug": "hello-world",
+		})
+	})
+
+	t.Run("script_string_literal_escaping", func(t *testing.T) {
+		src := `<script>var p = "{{.Path}}"; var q = '{{.Msg}}';</script>`
+		tmpl := template.Must(template.New("script_str").Funcs(functions).Parse(src))
+		ft, ok := compileFastTemplate(tmpl)
+		if !ok {
+			t.Fatal("expected script string literal template to compile to fast bytecode")
+		}
+		vm := ft.render(map[string]any{
+			"Path": "/admin",
+			"Msg":  "a\"b'</script>\n\u2028\\",
+		})
+		got := string(vm.buf)
+		releaseFastVM(vm)
+
+		if !strings.Contains(got, `var p = "\/admin";`) {
+			t.Fatalf("unexpected script path output: %q", got)
+		}
+		if strings.Contains(got, "</script>\n") || !strings.Contains(got, `\u003c\/script\u003e`) {
+			t.Fatalf("expected </script> to be escaped safely, got: %q", got)
+		}
+		if !strings.Contains(got, `\'`) || !strings.Contains(got, `\"`) || !strings.Contains(got, `\n`) || !strings.Contains(got, `\u2028`) || !strings.Contains(got, `\\`) {
+			t.Fatalf("expected JS string metacharacters to be escaped, got: %q", got)
+		}
+	})
+
+	t.Run("call_builtin_and_method_with_args", func(t *testing.T) {
+		at := time.Date(2026, 12, 20, 14, 30, 0, 0, time.UTC)
+		type entry struct {
+			Name      string
+			UpdatedAt time.Time
+			Fn        func() string
+		}
+		src := `<div>{{call .Entry.Fn | safe}}|{{.Entry.UpdatedAt.Format "Jan 02, 15:04"}}|{{call .Sum 4 5}}</div>`
+		assertFastMatchesHTML(t, "call_and_method", src, map[string]any{
+			"Entry": entry{
+				Name:      "test",
+				UpdatedAt: at,
+				Fn:        func() string { return "<b>42</b>" },
+			},
+			"Sum": func(a, b int) int { return a + b },
+		})
+	})
+
+	t.Run("boolean_html_attr_in_if", func(t *testing.T) {
+		src := `<select>{{range .DBs}}<option value="{{.}}" {{if eq . $.Selected}}selected{{end}}>{{.}}</option>{{end}}</select><input type="text" {{if .Disabled}}disabled{{else}}autofocus{{end}}>`
+		assertFastMatchesHTML(t, "bool_attr_if", src, map[string]any{
+			"DBs":      []string{"main", "analytics"},
+			"Selected": "analytics",
+			"Disabled": true,
+		})
+		assertFastMatchesHTML(t, "bool_attr_else", src, map[string]any{
+			"DBs":      []string{"main", "analytics"},
+			"Selected": "main",
+			"Disabled": false,
+		})
+	})
+
+	t.Run("event_attr_js_string_escaping", func(t *testing.T) {
+		src := `<img src="/a.png" onerror="this.onerror=null;this.src='{{.Fallback}}';"><button onclick='open("{{.ID}}")'>go</button>`
+		tmpl := template.Must(template.New("event_attr").Funcs(functions).Parse(src))
+		ft, reason := compileFastTemplateWithReason(tmpl)
+		if reason != "" || ft == nil {
+			t.Fatalf("expected event attr JS string template to compile fast, got reason=%q", reason)
+		}
+		vm := ft.render(map[string]any{
+			"Fallback": `/img/x.png'"><` + "\n\\",
+			"ID":       `42"'`,
+		})
+		got := string(vm.buf)
+		releaseFastVM(vm)
+
+		if !strings.Contains(got, `\u0027\u0022\u003e\u003c\n\\`) {
+			t.Fatalf("expected double-safe unicode JS/HTML escaping in onerror, got: %q", got)
+		}
+		if !strings.Contains(got, `open("42\u0022\u0027")`) {
+			t.Fatalf("expected double-safe unicode JS/HTML escaping in onclick, got: %q", got)
+		}
+	})
 }
 
 func TestFastTemplateFallback(t *testing.T) {
-	customFuncs := template.FuncMap{
-		"customShout": func(s string) string { return s + "!" },
-	}
-	mergedFuncs := template.FuncMap{}
-	for k, v := range functions {
-		mergedFuncs[k] = v
-	}
-	for k, v := range customFuncs {
-		mergedFuncs[k] = v
-	}
+	prevJS := functions["testJS"]
+	functions["testJS"] = func(s string) template.JS { return template.JS(s) }
+	defer func() {
+		if prevJS == nil {
+			delete(functions, "testJS")
+		} else {
+			functions["testJS"] = prevJS
+		}
+	}()
 
 	fallbacks := []struct {
 		name string
 		src  string
 	}{
-		{"script_ctx", `<script>const x = {{.Val}};</script>`},
+		{"script_bare_expr", `<script>const x = {{.Val}};</script>`},
+		{"script_safe_expr", `<script>const x = "{{.Val | safe}}";</script>`},
 		{"style_ctx", `<style>.a { color: {{.Color}}; }</style>`},
-		{"href_attr", `<a href="{{.URL}}">go</a>`},
-		{"src_attr", `<img src="{{.URL}}">`},
-		{"onclick_attr", `<button onclick="{{.JS}}">click</button>`},
+		{"onclick_bare_js", `<button onclick="{{.JS}}">click</button>`},
+		{"onclick_safe_js_str", `<button onclick="fn('{{.JS | safe}}')">click</button>`},
+		{"blocked_bool_attr_if", `<button {{if .Flag}}onclick{{end}}="x">click</button>`},
 		{"style_attr", `<div style="{{.S}}">x</div>`},
 		{"unquoted_attr", `<div id={{.ID}}>x</div>`},
 		{"comment_ctx", `<!-- {{.Note}} -->`},
-		{"custom_func", `<div>{{customShout .Val}}</div>`},
+		{"safe_in_url_attr", `<a href="{{.URL | safe}}">go</a>`},
+		{"js_return_func", `<div>{{testJS .Val}}</div>`},
 		{"recursive_template", `{{define "rec"}}{{template "rec" .}}{{end}}{{template "rec" .}}`},
 		{"divergent_if_ctx", `{{if .Flag}}<div class="{{end}}{{.Val}}`},
 	}
 
 	for _, tc := range fallbacks {
 		t.Run(tc.name, func(t *testing.T) {
-			tmpl := template.Must(template.New(tc.name).Funcs(mergedFuncs).Parse(tc.src))
-			if ft, ok := compileFastTemplate(tmpl); ok || ft != nil {
-				t.Fatalf("%s: expected fallback to html/template, but compiled to fast bytecode", tc.name)
+			tmpl := template.Must(template.New(tc.name).Funcs(functions).Parse(tc.src))
+			if ft, reason := compileFastTemplateWithReason(tmpl); reason == "" || ft != nil {
+				t.Fatalf("%s: expected fallback to html/template with reason, got ft=%v reason=%q", tc.name, ft, reason)
 			}
 		})
 	}

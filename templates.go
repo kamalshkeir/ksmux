@@ -143,11 +143,11 @@ func (router *Router) LocalTemplates(pathToDir string) error {
 				}
 
 				cachedTemplates.Set(name, t)
-				if ft, ok := compileFastTemplate(t); ok {
+				if ft, reason := compileFastTemplateWithReason(t); reason == "" {
 					cachedFastTemplates.Set(name, ft)
 				} else {
 					cachedFastTemplates.Delete(name)
-					lg.Debug("template fallback to html/template", "template", name)
+					lg.Warn("template fallback to html/template", "template", name, "reason", reason)
 				}
 			}
 			return nil
@@ -215,11 +215,11 @@ func (router *Router) EmbededTemplates(template_embed embed.FS, rootDir string) 
 				}
 
 				cachedTemplates.Set(name, t)
-				if ft, ok := compileFastTemplate(t); ok {
+				if ft, reason := compileFastTemplateWithReason(t); reason == "" {
 					cachedFastTemplates.Set(name, ft)
 				} else {
 					cachedFastTemplates.Delete(name)
-					lg.Debug("template fallback to html/template", "template", name)
+					lg.Warn("template fallback to html/template", "template", name, "reason", reason)
 				}
 			}
 			return nil

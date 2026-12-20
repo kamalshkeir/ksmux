@@ -3,11 +3,13 @@ package ksmux
 import (
 	"fmt"
 	"html/template"
+	"net/http"
 	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"text/template/parse"
+	"time"
 	"unsafe"
 
 	"github.com/kamalshkeir/ksmux/jsonencdec"
@@ -26,10 +28,25 @@ const (
 	ctxAttrSingle
 	ctxAttrUnquoted
 	ctxScript
+	ctxScriptStrDouble
+	ctxScriptStrSingle
+	ctxScriptLineComment
+	ctxScriptBlockComment
 	ctxStyle
 	ctxComment
 	ctxTagOpen
 	ctxUnsafe
+)
+
+type emitMode uint8
+
+const (
+	emitHTML emitMode = iota
+	emitRaw
+	emitURLStart
+	emitURL
+	emitJSString
+	emitJSAttrString
 )
 
 type opCode uint8
@@ -47,12 +64,14 @@ const (
 )
 
 type fastInstr struct {
-	op     opCode
-	escape bool
-	target int // jump target PC
-	slot   int // local variable slot
-	static []byte
-	expr   *fastExpr
+	op      opCode
+	mode    emitMode
+	target  int // jump target PC
+	slot    int // local variable slot (opSetVar)
+	keySlot int // loop key/index slot (opRangeBegin), -1 if unused
+	valSlot int // loop value slot (opRangeBegin), -1 if unused
+	static  []byte
+	expr    *fastExpr
 }
 
 type exprKind uint8
@@ -83,6 +102,15 @@ const (
 	exprAdd
 	exprPrintf
 	exprPrint
+	exprDate
+	exprJSTime
+	exprSlug
+	exprTruncate
+	exprUUID
+	exprCSRFToken
+	exprCustomFunc
+	exprCall
+	exprMethodCall
 )
 
 type fastFieldStep struct {
@@ -91,13 +119,17 @@ type fastFieldStep struct {
 }
 
 type fastExpr struct {
-	kind   exprKind
-	base   *fastExpr       // nil means current dot for exprField
-	steps  []fastFieldStep // field/key path for exprField
-	slot   int             // variable slot for exprVar
-	lit    fastVal         // pre-unpacked literal for exprLit
-	litAny any             // original literal value
-	args   []*fastExpr
+	kind       exprKind
+	base       *fastExpr       // nil means current dot for exprField
+	steps      []fastFieldStep // field/key path for exprField
+	slot       int             // variable slot for exprVar
+	lit        fastVal         // pre-unpacked literal for exprLit
+	litAny     any             // original literal value
+	args       []*fastExpr
+	methodName string        // method name for exprMethodCall
+	customFn   reflect.Value // pre-resolved FuncMap entry for exprCustomFunc
+	fnVariadic bool
+	fnHasErr   bool
 }
 
 type fastTemplate struct {
@@ -107,9 +139,11 @@ type fastTemplate struct {
 }
 
 type fastLoop struct {
-	val   fastVal
-	idx   int
-	count int
+	val     fastVal
+	idx     int
+	count   int
+	keySlot int
+	valSlot int
 	// Fast slice iteration without reflect:
 	isSlice bool
 	data    unsafe.Pointer
@@ -126,6 +160,16 @@ type fastVMState struct {
 	vars  []fastVal
 	loops []fastLoop
 }
+
+var (
+	typeJS       = reflect.TypeOf(template.JS(""))
+	typeJSStr    = reflect.TypeOf(template.JSStr(""))
+	typeURL      = reflect.TypeOf(template.URL(""))
+	typeCSS      = reflect.TypeOf(template.CSS(""))
+	typeHTMLAttr = reflect.TypeOf(template.HTMLAttr(""))
+	typeSrcset   = reflect.TypeOf(template.Srcset(""))
+	typeError    = reflect.TypeOf((*error)(nil)).Elem()
+)
 
 var fastVMPool = sync.Pool{
 	New: func() any {
@@ -168,12 +212,16 @@ func releaseFastVM(vm *fastVMState) {
 }
 
 // compileFastTemplate lowers a parsed html/template into flat bytecode with
-// inlined define/template blocks. Returns (nil, false) for any unsupported
-// construct or sensitive HTML context so the caller falls back cleanly to
-// the standard html/template.
+// inlined define/template blocks. When compilation cannot guarantee parity or
+// safety, it returns (nil, false) and callers fall back to html/template.
 func compileFastTemplate(t *template.Template) (*fastTemplate, bool) {
+	ft, reason := compileFastTemplateWithReason(t)
+	return ft, reason == ""
+}
+
+func compileFastTemplateWithReason(t *template.Template) (*fastTemplate, string) {
 	if t == nil || t.Tree == nil || t.Tree.Root == nil {
-		return nil, false
+		return nil, "empty template tree"
 	}
 
 	trees := make(map[string]*parse.Tree, len(t.Templates()))
@@ -185,21 +233,25 @@ func compileFastTemplate(t *template.Template) (*fastTemplate, bool) {
 
 	c := &fastCompiler{
 		trees:    trees,
+		funcMap:  functions,
 		varSlots: make(map[string]int),
 		inlining: make(map[string]bool),
 		ctx:      ctxText,
 	}
 
 	if !c.compileList(t.Tree.Root) {
-		return nil, false
+		if c.reason == "" {
+			return nil, "unsupported construct"
+		}
+		return nil, c.reason
 	}
 	c.flushStatic()
 
 	return &fastTemplate{
 		code:     c.code,
-		numVars:  len(c.varSlots),
+		numVars:  c.numVars,
 		maxDepth: c.maxDepth,
-	}, true
+	}, ""
 }
 
 type scopeFrame struct {
@@ -211,17 +263,31 @@ type scopeFrame struct {
 }
 
 type fastCompiler struct {
-	trees    map[string]*parse.Tree
-	code     []fastInstr
-	pending  []byte
-	varSlots map[string]int
-	inlining map[string]bool
-	depth    int
-	maxDepth int
-	ctx      htmlCtx
-	tagBuf   string
-	attrBuf  string
-	scope    *scopeFrame
+	trees     map[string]*parse.Tree
+	funcMap   template.FuncMap
+	code      []fastInstr
+	pending   []byte
+	varSlots  map[string]int
+	numVars   int
+	inlining  map[string]bool
+	depth     int
+	maxDepth  int
+	ctx       htmlCtx
+	tagBuf    string
+	attrBuf   string
+	attrStart bool
+	attrJSStr byte
+	attrJSEsc bool
+	jsEsc     bool
+	scope     *scopeFrame
+	reason    string
+}
+
+func (c *fastCompiler) fail(msg string) bool {
+	if c.reason == "" {
+		c.reason = msg
+	}
+	return false
 }
 
 func (c *fastCompiler) emitStatic(s string) {
@@ -229,7 +295,7 @@ func (c *fastCompiler) emitStatic(s string) {
 		return
 	}
 	c.pending = append(c.pending, s...)
-	c.ctx = advanceHTMLCtx(c.ctx, s, &c.tagBuf, &c.attrBuf)
+	c.ctx = advanceHTMLCtx(c.ctx, s, &c.tagBuf, &c.attrBuf, &c.attrStart, &c.attrJSStr, &c.attrJSEsc, &c.jsEsc)
 }
 
 func (c *fastCompiler) flushStatic() {
@@ -256,34 +322,127 @@ func (c *fastCompiler) slotForVar(name string) int {
 	if idx, ok := c.varSlots[name]; ok {
 		return idx
 	}
-	idx := len(c.varSlots)
+	idx := c.numVars
+	c.numVars++
 	c.varSlots[name] = idx
 	return idx
 }
 
-func (c *fastCompiler) canEmitInCurrentCtx(e *fastExpr) bool {
+func (c *fastCompiler) newLoopSlot(name string) int {
+	idx := c.numVars
+	c.numVars++
+	c.varSlots[name] = idx
+	return idx
+}
+
+func (c *fastCompiler) emitModeForCurrentCtx(e *fastExpr) (emitMode, bool) {
 	switch c.ctx {
 	case ctxText:
-		return true
+		if e.kind == exprSafe {
+			return emitRaw, true
+		}
+		return emitHTML, true
 	case ctxAttrDouble, ctxAttrSingle:
 		attr := strings.ToLower(c.attrBuf)
-		if isUnsafeAttr(attr) {
+		if isEventAttr(attr) {
+			if e.kind == exprSafe {
+				return emitHTML, c.fail("safe expr in event attribute: " + attr)
+			}
+			if c.attrJSStr != 0 {
+				return emitJSAttrString, true
+			}
+			return emitHTML, c.fail("blocked attribute: " + attr)
+		}
+		if isBlockedAttr(attr) {
+			return emitHTML, c.fail("blocked attribute: " + attr)
+		}
+		if isURLAttr(attr) {
+			if e.kind == exprSafe {
+				return emitHTML, c.fail("safe expr in url attribute: " + attr)
+			}
+			if c.attrStart {
+				c.attrStart = false
+				return emitURLStart, true
+			}
+			return emitURL, true
+		}
+		if e.kind == exprSafe {
+			return emitRaw, true
+		}
+		return emitHTML, true
+	case ctxScriptStrDouble, ctxScriptStrSingle:
+		if e.kind == exprSafe {
+			return emitHTML, c.fail("safe expr in script string")
+		}
+		return emitJSString, true
+	default:
+		// ctxScript (bare JS), ctxStyle, ctxAttrUnquoted, ctxComment, ctxTagOpen,
+		// script comments, and ctxUnsafe fall back to html/template.
+		return emitHTML, c.fail("unsupported html context: " + htmlCtxName(c.ctx))
+	}
+}
+
+func htmlCtxName(ctx htmlCtx) string {
+	switch ctx {
+	case ctxText:
+		return "text"
+	case ctxAttrDouble:
+		return "attr-double"
+	case ctxAttrSingle:
+		return "attr-single"
+	case ctxAttrUnquoted:
+		return "attr-unquoted"
+	case ctxScript:
+		return "script"
+	case ctxScriptStrDouble, ctxScriptStrSingle:
+		return "script-string"
+	case ctxScriptLineComment, ctxScriptBlockComment:
+		return "script-comment"
+	case ctxStyle:
+		return "style"
+	case ctxComment:
+		return "html-comment"
+	case ctxTagOpen:
+		return "tag-open"
+	default:
+		return "unsafe"
+	}
+}
+
+func isSafeBoolAttrName(name string) bool {
+	if len(name) == 0 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		ch := name[i]
+		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+		if !isAlphaNum && ch != '-' && ch != '_' {
 			return false
 		}
+	}
+	lower := strings.ToLower(name)
+	return !isBlockedAttr(lower) && !isURLAttr(lower)
+}
+
+func isURLAttr(attr string) bool {
+	switch attr {
+	case "href", "src", "action", "formaction", "data", "poster", "cite":
 		return true
 	default:
-		// ctxScript, ctxStyle, ctxAttrUnquoted, ctxComment, ctxTagOpen, ctxUnsafe
-		// always fall back to html/template for full contextual escaping.
 		return false
 	}
 }
 
-func isUnsafeAttr(attr string) bool {
-	if strings.HasPrefix(attr, "on") {
+func isEventAttr(attr string) bool {
+	return strings.HasPrefix(attr, "on")
+}
+
+func isBlockedAttr(attr string) bool {
+	if isEventAttr(attr) {
 		return true
 	}
 	switch attr {
-	case "href", "src", "action", "formaction", "data", "poster", "cite", "style", "srcdoc", "srcset":
+	case "style", "srcdoc", "srcset":
 		return true
 	default:
 		return false
@@ -294,10 +453,10 @@ func sameHTMLCtx(c1 htmlCtx, t1, a1 string, c2 htmlCtx, t2, a2 string) bool {
 	if c1 != c2 {
 		return false
 	}
-	if c1 == ctxText || c1 == ctxComment || c1 == ctxScript || c1 == ctxStyle {
-		return true
+	if c1 == ctxAttrDouble || c1 == ctxAttrSingle || c1 == ctxAttrUnquoted || c1 == ctxTagOpen {
+		return t1 == t2 && a1 == a2
 	}
-	return t1 == t2 && a1 == a2
+	return true
 }
 
 func (c *fastCompiler) compileList(list *parse.ListNode) bool {
@@ -326,7 +485,6 @@ func (c *fastCompiler) compileNode(n parse.Node) bool {
 			return true
 		}
 		if len(node.Pipe.Decl) > 0 {
-			// Support single variable declaration/assignment ($x := expr).
 			if len(node.Pipe.Decl) != 1 {
 				return false
 			}
@@ -346,13 +504,14 @@ func (c *fastCompiler) compileNode(n parse.Node) bool {
 		if !ok {
 			return false
 		}
-		if !c.canEmitInCurrentCtx(expr) {
+		mode, ok := c.emitModeForCurrentCtx(expr)
+		if !ok {
 			return false
 		}
 		c.emit(fastInstr{
-			op:     opEmit,
-			escape: expr.kind != exprSafe,
-			expr:   expr,
+			op:   opEmit,
+			mode: mode,
+			expr: expr,
 		})
 		return true
 
@@ -362,6 +521,7 @@ func (c *fastCompiler) compileNode(n parse.Node) bool {
 			return false
 		}
 		savedCtx, savedTag, savedAttr := c.ctx, c.tagBuf, c.attrBuf
+		savedAttrStart, savedAttrJSStr, savedAttrJSEsc, savedJSEsc := c.attrStart, c.attrJSStr, c.attrJSEsc, c.jsEsc
 		jfIdx := c.emit(fastInstr{op: opJumpIfFalse, expr: cond})
 		if !c.compileList(node.List) {
 			return false
@@ -371,18 +531,29 @@ func (c *fastCompiler) compileNode(n parse.Node) bool {
 			jEndIdx := c.emit(fastInstr{op: opJump})
 			c.code[jfIdx].target = len(c.code)
 			c.ctx, c.tagBuf, c.attrBuf = savedCtx, savedTag, savedAttr
+			c.attrStart, c.attrJSStr, c.attrJSEsc, c.jsEsc = savedAttrStart, savedAttrJSStr, savedAttrJSEsc, savedJSEsc
 			if !c.compileList(node.ElseList) {
 				return false
 			}
 			if !sameHTMLCtx(c.ctx, c.tagBuf, c.attrBuf, ctxAfterIf, tagAfterIf, attrAfterIf) {
-				// Divergent HTML context across branches -> fall back safely.
-				return false
+				if c.ctx == ctxAttrUnquoted && ctxAfterIf == ctxAttrUnquoted && c.tagBuf == tagAfterIf &&
+					(c.attrBuf == "" || isSafeBoolAttrName(c.attrBuf)) && (attrAfterIf == "" || isSafeBoolAttrName(attrAfterIf)) {
+					c.attrBuf = ""
+				} else {
+					return c.fail("divergent html context in if/else")
+				}
 			}
 			c.flushStatic()
 			c.code[jEndIdx].target = len(c.code)
 		} else {
 			if !sameHTMLCtx(c.ctx, c.tagBuf, c.attrBuf, savedCtx, savedTag, savedAttr) {
-				return false
+				// Allow static boolean HTML attributes (e.g. {{if .Cond}}selected{{end}}).
+				if c.ctx == ctxAttrUnquoted && savedCtx == ctxAttrUnquoted && c.tagBuf == savedTag &&
+					savedAttr == "" && isSafeBoolAttrName(c.attrBuf) {
+					c.attrBuf = ""
+				} else {
+					return c.fail("divergent html context in if")
+				}
 			}
 			c.flushStatic()
 			c.code[jfIdx].target = len(c.code)
@@ -390,8 +561,7 @@ func (c *fastCompiler) compileNode(n parse.Node) bool {
 		return true
 
 	case *parse.RangeNode:
-		if node.Pipe == nil || len(node.Pipe.Decl) > 0 {
-			// Range declarations ($i, $v := ...) fall back cleanly.
+		if node.Pipe == nil || len(node.Pipe.Decl) > 2 {
 			return false
 		}
 		if c.scope != nil && c.scope.overlay != nil {
@@ -402,10 +572,38 @@ func (c *fastCompiler) compileNode(n parse.Node) bool {
 		if !ok {
 			return false
 		}
+		keySlot, valSlot := -1, -1
+		var savedVars map[string]int
+		if len(node.Pipe.Decl) > 0 {
+			savedVars = make(map[string]int, len(c.varSlots))
+			for k, v := range c.varSlots {
+				savedVars[k] = v
+			}
+			if len(node.Pipe.Decl) == 1 {
+				name := node.Pipe.Decl[0].Ident[0]
+				if name == "$" {
+					return false
+				}
+				valSlot = c.newLoopSlot(name)
+			} else {
+				kName := node.Pipe.Decl[0].Ident[0]
+				vName := node.Pipe.Decl[1].Ident[0]
+				if kName == "$" || vName == "$" {
+					return false
+				}
+				keySlot = c.newLoopSlot(kName)
+				valSlot = c.newLoopSlot(vName)
+			}
+		}
+
 		savedCtx, savedTag, savedAttr := c.ctx, c.tagBuf, c.attrBuf
-		rbIdx := c.emit(fastInstr{op: opRangeBegin, expr: expr})
+		savedAttrStart, savedJSEsc := c.attrStart, c.jsEsc
+		rbIdx := c.emit(fastInstr{op: opRangeBegin, expr: expr, keySlot: keySlot, valSlot: valSlot})
 		if !c.compileList(node.List) {
 			return false
+		}
+		if savedVars != nil {
+			c.varSlots = savedVars
 		}
 		if !sameHTMLCtx(c.ctx, c.tagBuf, c.attrBuf, savedCtx, savedTag, savedAttr) {
 			return false
@@ -415,6 +613,7 @@ func (c *fastCompiler) compileNode(n parse.Node) bool {
 			jDoneIdx := c.emit(fastInstr{op: opJump})
 			c.code[rbIdx].target = len(c.code)
 			c.ctx, c.tagBuf, c.attrBuf = savedCtx, savedTag, savedAttr
+			c.attrStart, c.jsEsc = savedAttrStart, savedJSEsc
 			if !c.compileList(node.ElseList) {
 				return false
 			}
@@ -441,6 +640,7 @@ func (c *fastCompiler) compileNode(n parse.Node) bool {
 			return false
 		}
 		savedCtx, savedTag, savedAttr := c.ctx, c.tagBuf, c.attrBuf
+		savedAttrStart, savedJSEsc := c.attrStart, c.jsEsc
 		jfIdx := c.emit(fastInstr{op: opJumpIfFalse, expr: expr})
 		c.emit(fastInstr{op: opPushDot, expr: expr})
 		if !c.compileList(node.List) {
@@ -452,6 +652,7 @@ func (c *fastCompiler) compileNode(n parse.Node) bool {
 			jEndIdx := c.emit(fastInstr{op: opJump})
 			c.code[jfIdx].target = len(c.code)
 			c.ctx, c.tagBuf, c.attrBuf = savedCtx, savedTag, savedAttr
+			c.attrStart, c.jsEsc = savedAttrStart, savedJSEsc
 			if !c.compileList(node.ElseList) {
 				return false
 			}
@@ -478,12 +679,15 @@ func (c *fastCompiler) compileNode(n parse.Node) bool {
 }
 
 func (c *fastCompiler) inlineTemplate(node *parse.TemplateNode) bool {
-	if c.depth >= maxFastInlineDepth || c.inlining[node.Name] {
-		return false
+	if c.depth >= maxFastInlineDepth {
+		return c.fail("template inline depth exceeded: " + node.Name)
+	}
+	if c.inlining[node.Name] {
+		return c.fail("recursive template: " + node.Name)
 	}
 	sub, ok := c.trees[node.Name]
 	if !ok || sub == nil || sub.Root == nil {
-		return false
+		return c.fail("missing template: " + node.Name)
 	}
 
 	c.depth++
@@ -558,25 +762,44 @@ func (c *fastCompiler) tryExtractMapKV(pipe *parse.PipeNode) (map[string]*fastEx
 	return overlay, true
 }
 
+// compilePipe compiles single- or multi-stage pipelines (a | b | c).
 func (c *fastCompiler) compilePipe(pipe *parse.PipeNode) (*fastExpr, bool) {
-	if pipe == nil || len(pipe.Cmds) != 1 {
+	if pipe == nil || len(pipe.Cmds) == 0 {
 		return nil, false
 	}
-	return c.compileCmd(pipe.Cmds[0])
+	prev, ok := c.compileCmd(pipe.Cmds[0], nil)
+	if !ok {
+		return nil, false
+	}
+	for i := 1; i < len(pipe.Cmds); i++ {
+		prev, ok = c.compileCmd(pipe.Cmds[i], prev)
+		if !ok {
+			return nil, false
+		}
+	}
+	return prev, true
 }
 
-func (c *fastCompiler) compileCmd(cmd *parse.CommandNode) (*fastExpr, bool) {
+func (c *fastCompiler) compileCmd(cmd *parse.CommandNode, piped *fastExpr) (*fastExpr, bool) {
 	if cmd == nil || len(cmd.Args) == 0 {
 		return nil, false
 	}
-	if len(cmd.Args) == 1 {
+	if len(cmd.Args) == 1 && piped == nil {
+		if ident, ok := cmd.Args[0].(*parse.IdentifierNode); ok {
+			// Zero-arg function call (e.g. {{generateUUID}}).
+			return c.compileFuncCall(ident.Ident, nil)
+		}
 		return c.compileArg(cmd.Args[0])
 	}
 	ident, ok := cmd.Args[0].(*parse.IdentifierNode)
 	if !ok {
-		return nil, false
+		return c.compileMethodCmd(cmd, piped)
 	}
-	args := make([]*fastExpr, len(cmd.Args)-1)
+	extra := 0
+	if piped != nil {
+		extra = 1
+	}
+	args := make([]*fastExpr, len(cmd.Args)-1+extra)
 	for i := 1; i < len(cmd.Args); i++ {
 		e, ok := c.compileArg(cmd.Args[i])
 		if !ok {
@@ -584,8 +807,86 @@ func (c *fastCompiler) compileCmd(cmd *parse.CommandNode) (*fastExpr, bool) {
 		}
 		args[i-1] = e
 	}
+	if piped != nil {
+		args[len(args)-1] = piped
+	}
+	return c.compileFuncCall(ident.Ident, args)
+}
 
-	switch ident.Ident {
+func (c *fastCompiler) compileMethodCmd(cmd *parse.CommandNode, piped *fastExpr) (*fastExpr, bool) {
+	var receiver *fastExpr
+	var methodName string
+
+	switch head := cmd.Args[0].(type) {
+	case *parse.FieldNode:
+		if len(head.Ident) == 0 {
+			return nil, false
+		}
+		methodName = head.Ident[len(head.Ident)-1]
+		if len(head.Ident) == 1 {
+			receiver = &fastExpr{kind: exprDot}
+		} else {
+			receiver = c.compileField(nil, head.Ident[:len(head.Ident)-1])
+		}
+	case *parse.VariableNode:
+		if len(head.Ident) < 2 {
+			return nil, false
+		}
+		methodName = head.Ident[len(head.Ident)-1]
+		if head.Ident[0] == "$" {
+			if len(head.Ident) == 2 {
+				receiver = &fastExpr{kind: exprRoot}
+			} else {
+				receiver = c.compileField(&fastExpr{kind: exprRoot}, head.Ident[1:len(head.Ident)-1])
+			}
+		} else {
+			slot, ok := c.varSlots[head.Ident[0]]
+			if !ok {
+				return nil, false
+			}
+			base := &fastExpr{kind: exprVar, slot: slot}
+			if len(head.Ident) == 2 {
+				receiver = base
+			} else {
+				receiver = c.compileField(base, head.Ident[1:len(head.Ident)-1])
+			}
+		}
+	default:
+		c.fail("unsupported command head")
+		return nil, false
+	}
+
+	extra := 0
+	if piped != nil {
+		extra = 1
+	}
+	args := make([]*fastExpr, len(cmd.Args)-1+extra)
+	for i := 1; i < len(cmd.Args); i++ {
+		e, ok := c.compileArg(cmd.Args[i])
+		if !ok {
+			return nil, false
+		}
+		args[i-1] = e
+	}
+	if piped != nil {
+		args[len(args)-1] = piped
+	}
+	return &fastExpr{
+		kind:       exprMethodCall,
+		base:       receiver,
+		methodName: methodName,
+		args:       args,
+	}, true
+}
+
+func (c *fastCompiler) compileFuncCall(name string, args []*fastExpr) (*fastExpr, bool) {
+	switch name {
+	case "call":
+		if len(args) < 1 {
+			c.fail("call requires at least 1 argument")
+			return nil, false
+		}
+		return &fastExpr{kind: exprCall, args: args}, true
 	case "len":
 		if len(args) != 1 {
 			return nil, false
@@ -672,10 +973,78 @@ func (c *fastCompiler) compileCmd(cmd *parse.CommandNode) (*fastExpr, bool) {
 		return &fastExpr{kind: exprPrintf, args: args}, true
 	case "print":
 		return &fastExpr{kind: exprPrint, args: args}, true
+	case "date":
+		if len(args) != 1 {
+			return nil, false
+		}
+		return &fastExpr{kind: exprDate, args: args}, true
+	case "jsTime":
+		if len(args) != 1 {
+			return nil, false
+		}
+		return &fastExpr{kind: exprJSTime, args: args}, true
+	case "slug":
+		if len(args) != 1 {
+			return nil, false
+		}
+		return &fastExpr{kind: exprSlug, args: args}, true
+	case "truncate":
+		if len(args) != 2 {
+			return nil, false
+		}
+		return &fastExpr{kind: exprTruncate, args: args}, true
+	case "generateUUID":
+		if len(args) != 0 {
+			return nil, false
+		}
+		return &fastExpr{kind: exprUUID}, true
+	case "csrf_token":
+		if len(args) != 1 {
+			return nil, false
+		}
+		return &fastExpr{kind: exprCSRFToken, args: args}, true
 	default:
-		// Unknown function or custom FuncMap entry -> fall back to html/template.
+		return c.compileCustomFunc(name, args)
+	}
+}
+
+func (c *fastCompiler) compileCustomFunc(name string, args []*fastExpr) (*fastExpr, bool) {
+	fnVal, ok := c.funcMap[name]
+	if !ok || fnVal == nil {
+		c.fail("unknown function: " + name)
 		return nil, false
 	}
+	rv := reflect.ValueOf(fnVal)
+	if rv.Kind() != reflect.Func {
+		c.fail("non-func template entry: " + name)
+		return nil, false
+	}
+	ft := rv.Type()
+	numOut := ft.NumOut()
+	if numOut != 1 && !(numOut == 2 && ft.Out(1).Implements(typeError)) {
+		c.fail("unsupported func return signature: " + name)
+		return nil, false
+	}
+	// Functions returning specialized html/template safe types fall back cleanly.
+	out0 := ft.Out(0)
+	if out0 == typeJS || out0 == typeJSStr || out0 == typeURL || out0 == typeCSS || out0 == typeHTMLAttr || out0 == typeSrcset {
+		c.fail("specialized html/template return type: " + name)
+		return nil, false
+	}
+	if ft.IsVariadic() {
+		if len(args) < ft.NumIn()-1 {
+			return nil, false
+		}
+	} else if len(args) != ft.NumIn() {
+		return nil, false
+	}
+	return &fastExpr{
+		kind:       exprCustomFunc,
+		args:       args,
+		customFn:   rv,
+		fnVariadic: ft.IsVariadic(),
+		fnHasErr:   numOut == 2,
+	}, true
 }
 
 func (c *fastCompiler) compileArg(arg parse.Node) (*fastExpr, bool) {
@@ -690,8 +1059,7 @@ func (c *fastCompiler) compileArg(arg parse.Node) (*fastExpr, bool) {
 		return &fastExpr{kind: exprLit, lit: unpackFastVal(a.Text), litAny: a.Text}, true
 	case *parse.NumberNode:
 		if a.IsInt {
-			v := int(a.Int64)
-			return &fastExpr{kind: exprLit, lit: unpackFastVal(v), litAny: v}, true
+			return &fastExpr{kind: exprLit, lit: fastIntVal(a.Int64), litAny: int(a.Int64)}, true
 		}
 		if a.IsUint {
 			v := uint(a.Uint64)
@@ -726,7 +1094,7 @@ func (c *fastCompiler) compileArg(arg parse.Node) (*fastExpr, bool) {
 	case *parse.PipeNode:
 		return c.compilePipe(a)
 	case *parse.IdentifierNode:
-		return nil, false
+		return c.compileFuncCall(a.Ident, nil)
 	default:
 		return nil, false
 	}
@@ -754,9 +1122,9 @@ func (c *fastCompiler) compileField(base *fastExpr, ident []string) *fastExpr {
 	return &fastExpr{kind: exprField, base: base, steps: steps}
 }
 
-// advanceHTMLCtx tracks HTML lexical context over static text chunks so the
-// compiler can reject dynamic expressions in sensitive contexts.
-func advanceHTMLCtx(ctx htmlCtx, s string, tagBuf, attrBuf *string) htmlCtx {
+// advanceHTMLCtx tracks HTML and script-string lexical context over static text
+// chunks so the compiler picks the right escaper or falls back safely.
+func advanceHTMLCtx(ctx htmlCtx, s string, tagBuf, attrBuf *string, attrStart *bool, attrJSStr *byte, attrJSEsc, jsEsc *bool) htmlCtx {
 	i := 0
 	for i < len(s) {
 		switch ctx {
@@ -773,6 +1141,7 @@ func advanceHTMLCtx(ctx htmlCtx, s string, tagBuf, attrBuf *string) htmlCtx {
 			}
 			*tagBuf = ""
 			*attrBuf = ""
+			*attrStart = false
 			ctx = ctxTagOpen
 
 		case ctxComment:
@@ -795,11 +1164,13 @@ func advanceHTMLCtx(ctx htmlCtx, s string, tagBuf, attrBuf *string) htmlCtx {
 			}
 			if s[i] == '>' {
 				i++
-				if *tagBuf == "script" {
+				switch *tagBuf {
+				case "script":
+					*jsEsc = false
 					ctx = ctxScript
-				} else if *tagBuf == "style" {
+				case "style":
 					ctx = ctxStyle
-				} else {
+				default:
 					ctx = ctxText
 				}
 				continue
@@ -812,11 +1183,13 @@ func advanceHTMLCtx(ctx htmlCtx, s string, tagBuf, attrBuf *string) htmlCtx {
 			i++
 			switch ch {
 			case '>':
-				if *tagBuf == "script" {
+				switch *tagBuf {
+				case "script":
+					*jsEsc = false
 					ctx = ctxScript
-				} else if *tagBuf == "style" {
+				case "style":
 					ctx = ctxStyle
-				} else {
+				default:
 					ctx = ctxText
 				}
 			case ' ', '\t', '\n', '\r', '/':
@@ -826,11 +1199,18 @@ func advanceHTMLCtx(ctx htmlCtx, s string, tagBuf, attrBuf *string) htmlCtx {
 					i++
 				}
 				if i < len(s) {
-					if s[i] == '"' {
+					switch s[i] {
+					case '"':
 						i++
+						*attrStart = true
+						*attrJSStr = 0
+						*attrJSEsc = false
 						ctx = ctxAttrDouble
-					} else if s[i] == '\'' {
+					case '\'':
 						i++
+						*attrStart = true
+						*attrJSStr = 0
+						*attrJSEsc = false
 						ctx = ctxAttrSingle
 					}
 				}
@@ -839,36 +1219,152 @@ func advanceHTMLCtx(ctx htmlCtx, s string, tagBuf, attrBuf *string) htmlCtx {
 			}
 
 		case ctxAttrDouble:
-			idx := strings.IndexByte(s[i:], '"')
-			if idx < 0 {
-				return ctxAttrDouble
+			isEv := isEventAttr(strings.ToLower(*attrBuf))
+			for i < len(s) {
+				ch := s[i]
+				i++
+				if ch == '"' {
+					*attrBuf = ""
+					*attrStart = false
+					*attrJSStr = 0
+					*attrJSEsc = false
+					ctx = ctxAttrUnquoted
+					break
+				}
+				*attrStart = false
+				if isEv {
+					if *attrJSStr != 0 {
+						if *attrJSEsc {
+							*attrJSEsc = false
+						} else if ch == '\\' {
+							*attrJSEsc = true
+						} else if ch == *attrJSStr {
+							*attrJSStr = 0
+						}
+					} else if ch == '\'' {
+						*attrJSStr = '\''
+					}
+				}
 			}
-			i += idx + 1
-			*attrBuf = ""
-			ctx = ctxAttrUnquoted
 
 		case ctxAttrSingle:
-			idx := strings.IndexByte(s[i:], '\'')
-			if idx < 0 {
-				return ctxAttrSingle
+			isEv := isEventAttr(strings.ToLower(*attrBuf))
+			for i < len(s) {
+				ch := s[i]
+				i++
+				if ch == '\'' {
+					*attrBuf = ""
+					*attrStart = false
+					*attrJSStr = 0
+					*attrJSEsc = false
+					ctx = ctxAttrUnquoted
+					break
+				}
+				*attrStart = false
+				if isEv {
+					if *attrJSStr != 0 {
+						if *attrJSEsc {
+							*attrJSEsc = false
+						} else if ch == '\\' {
+							*attrJSEsc = true
+						} else if ch == *attrJSStr {
+							*attrJSStr = 0
+						}
+					} else if ch == '"' {
+						*attrJSStr = '"'
+					}
+				}
 			}
-			i += idx + 1
-			*attrBuf = ""
-			ctx = ctxAttrUnquoted
 
 		case ctxScript:
-			lower := strings.ToLower(s[i:])
-			idx := strings.Index(lower, "</script")
+			ch := s[i]
+			if ch == '<' && i+8 <= len(s) && strings.EqualFold(s[i:i+8], "</script") {
+				end := strings.IndexByte(s[i:], '>')
+				if end < 0 {
+					return ctxUnsafe
+				}
+				i += end + 1
+				*tagBuf = ""
+				ctx = ctxText
+				continue
+			}
+			if ch == '/' && i+1 < len(s) {
+				if s[i+1] == '/' {
+					i += 2
+					ctx = ctxScriptLineComment
+					continue
+				}
+				if s[i+1] == '*' {
+					i += 2
+					ctx = ctxScriptBlockComment
+					continue
+				}
+			}
+			if ch == '"' {
+				i++
+				*jsEsc = false
+				ctx = ctxScriptStrDouble
+				continue
+			}
+			if ch == '\'' {
+				i++
+				*jsEsc = false
+				ctx = ctxScriptStrSingle
+				continue
+			}
+			i++
+
+		case ctxScriptStrDouble:
+			for i < len(s) {
+				ch := s[i]
+				i++
+				if *jsEsc {
+					*jsEsc = false
+					continue
+				}
+				if ch == '\\' {
+					*jsEsc = true
+					continue
+				}
+				if ch == '"' {
+					ctx = ctxScript
+					break
+				}
+			}
+
+		case ctxScriptStrSingle:
+			for i < len(s) {
+				ch := s[i]
+				i++
+				if *jsEsc {
+					*jsEsc = false
+					continue
+				}
+				if ch == '\\' {
+					*jsEsc = true
+					continue
+				}
+				if ch == '\'' {
+					ctx = ctxScript
+					break
+				}
+			}
+
+		case ctxScriptLineComment:
+			idx := strings.IndexByte(s[i:], '\n')
 			if idx < 0 {
-				return ctxScript
+				return ctxScriptLineComment
 			}
-			end := strings.IndexByte(s[i+idx:], '>')
-			if end < 0 {
-				return ctxUnsafe
+			i += idx + 1
+			ctx = ctxScript
+
+		case ctxScriptBlockComment:
+			idx := strings.Index(s[i:], "*/")
+			if idx < 0 {
+				return ctxScriptBlockComment
 			}
-			i += idx + end + 1
-			*tagBuf = ""
-			ctx = ctxText
+			i += idx + 2
+			ctx = ctxScript
 
 		case ctxStyle:
 			lower := strings.ToLower(s[i:])
@@ -910,7 +1406,20 @@ func (ft *fastTemplate) render(rootData any) *fastVMState {
 		case opEmit:
 			dot := vm.dots[len(vm.dots)-1]
 			val := evalExpr(inst.expr, root, dot, vm.vars)
-			buf = appendFastVal(buf, val, inst.escape)
+			switch inst.mode {
+			case emitHTML:
+				buf = appendFastVal(buf, val, true)
+			case emitRaw:
+				buf = appendFastVal(buf, val, false)
+			case emitURLStart:
+				buf = appendEscapedURLAttr(buf, valAsString(val), true)
+			case emitURL:
+				buf = appendEscapedURLAttr(buf, valAsString(val), false)
+			case emitJSString:
+				buf = appendEscapedJSString(buf, valAsString(val))
+			case emitJSAttrString:
+				buf = appendEscapedJSAttrString(buf, valAsString(val))
+			}
 
 		case opSetVar:
 			dot := vm.dots[len(vm.dots)-1]
@@ -935,13 +1444,19 @@ func (ft *fastTemplate) render(rootData any) *fastVMState {
 		case opRangeBegin:
 			dot := vm.dots[len(vm.dots)-1]
 			val := evalExpr(inst.expr, root, dot, vm.vars)
-			loop, elem, ok := startFastLoop(val)
+			loop, key, elem, ok := startFastLoop(val, inst.keySlot, inst.valSlot)
 			if !ok {
 				pc = inst.target - 1
 				continue
 			}
 			vm.loops = append(vm.loops, loop)
 			vm.dots = append(vm.dots, elem)
+			if loop.keySlot >= 0 {
+				vm.vars[loop.keySlot] = key
+			}
+			if loop.valSlot >= 0 {
+				vm.vars[loop.valSlot] = elem
+			}
 
 		case opRangeNext:
 			l := &vm.loops[len(vm.loops)-1]
@@ -951,7 +1466,14 @@ func (ft *fastTemplate) render(rootData any) *fastVMState {
 				vm.dots = vm.dots[:len(vm.dots)-1]
 				continue
 			}
-			vm.dots[len(vm.dots)-1] = nextFastLoopElem(l)
+			key, elem := nextFastLoopElem(l)
+			vm.dots[len(vm.dots)-1] = elem
+			if l.keySlot >= 0 {
+				vm.vars[l.keySlot] = key
+			}
+			if l.valSlot >= 0 {
+				vm.vars[l.valSlot] = elem
+			}
 			pc = inst.target - 1
 		}
 	}
@@ -960,62 +1482,65 @@ func (ft *fastTemplate) render(rootData any) *fastVMState {
 	return vm
 }
 
-func startFastLoop(val fastVal) (fastLoop, fastVal, bool) {
+func startFastLoop(val fastVal, keySlot, valSlot int) (fastLoop, fastVal, fastVal, bool) {
 	if val.ft == nil {
-		return fastLoop{}, fastVal{}, false
+		return fastLoop{}, fastVal{}, fastVal{}, false
 	}
 
 	// Fast path: direct slice memory iteration (zero alloc, zero reflect).
 	if val.ft.kind == reflect.Slice && val.ptr != nil && !val.ft.direct && val.ft.elem != nil {
 		sh := (*fastSliceHeader)(val.ptr)
 		if sh.len == 0 {
-			return fastLoop{}, fastVal{}, false
+			return fastLoop{}, fastVal{}, fastVal{}, false
 		}
 		l := fastLoop{
 			val:     val,
 			idx:     0,
 			count:   sh.len,
+			keySlot: keySlot,
+			valSlot: valSlot,
 			isSlice: true,
 			data:    sh.data,
 			elemFT:  val.ft.elem,
 		}
-		return l, sliceElemAt(l.data, 0, l.elemFT), true
+		return l, fastIntVal(0), sliceElemAt(l.data, 0, l.elemFT), true
 	}
 
 	// Cold path: maps, arrays, channels, or non-addressable slices.
 	v := val.toAny()
 	if v == nil {
-		return fastLoop{}, fastVal{}, false
+		return fastLoop{}, fastVal{}, fastVal{}, false
 	}
 	rv := reflect.ValueOf(v)
 	switch rv.Kind() {
 	case reflect.Slice, reflect.Array:
 		n := rv.Len()
 		if n == 0 {
-			return fastLoop{}, fastVal{}, false
+			return fastLoop{}, fastVal{}, fastVal{}, false
 		}
-		l := fastLoop{val: val, idx: 0, count: n, rv: rv}
-		return l, unpackFastVal(rv.Index(0).Interface()), true
+		l := fastLoop{val: val, idx: 0, count: n, keySlot: keySlot, valSlot: valSlot, rv: rv}
+		return l, fastIntVal(0), unpackFastVal(rv.Index(0).Interface()), true
 	case reflect.Map:
 		keys := rv.MapKeys()
 		if len(keys) == 0 {
-			return fastLoop{}, fastVal{}, false
+			return fastLoop{}, fastVal{}, fastVal{}, false
 		}
-		l := fastLoop{val: val, idx: 0, count: len(keys), rv: rv, mapKeys: keys, isMap: true}
-		return l, unpackFastVal(rv.MapIndex(keys[0]).Interface()), true
+		l := fastLoop{val: val, idx: 0, count: len(keys), keySlot: keySlot, valSlot: valSlot, rv: rv, mapKeys: keys, isMap: true}
+		return l, unpackFastVal(keys[0].Interface()), unpackFastVal(rv.MapIndex(keys[0]).Interface()), true
 	default:
-		return fastLoop{}, fastVal{}, false
+		return fastLoop{}, fastVal{}, fastVal{}, false
 	}
 }
 
-func nextFastLoopElem(l *fastLoop) fastVal {
+func nextFastLoopElem(l *fastLoop) (fastVal, fastVal) {
 	if l.isSlice {
-		return sliceElemAt(l.data, l.idx, l.elemFT)
+		return fastIntVal(int64(l.idx)), sliceElemAt(l.data, l.idx, l.elemFT)
 	}
 	if l.isMap {
-		return unpackFastVal(l.rv.MapIndex(l.mapKeys[l.idx]).Interface())
+		k := l.mapKeys[l.idx]
+		return unpackFastVal(k.Interface()), unpackFastVal(l.rv.MapIndex(k).Interface())
 	}
-	return unpackFastVal(l.rv.Index(l.idx).Interface())
+	return fastIntVal(int64(l.idx)), unpackFastVal(l.rv.Index(l.idx).Interface())
 }
 
 func sliceElemAt(data unsafe.Pointer, idx int, elemFT *fastType) fastVal {
@@ -1063,7 +1588,7 @@ func evalExpr(e *fastExpr, root, dot fastVal, vars []fastVal) fastVal {
 		return cur
 	case exprLen:
 		n, _ := evalExpr(e.args[0], root, dot, vars).fastLen()
-		return unpackFastVal(n)
+		return fastIntVal(int64(n))
 	case exprNot:
 		b := !evalExpr(e.args[0], root, dot, vars).isTruthy()
 		return unpackFastVal(b)
@@ -1157,7 +1682,7 @@ func evalExpr(e *fastExpr, root, dot fastVal, vars []fastVal) fastVal {
 		a, okA := valAsInt64(evalExpr(e.args[0], root, dot, vars))
 		b, okB := valAsInt64(evalExpr(e.args[1], root, dot, vars))
 		if okA && okB {
-			return unpackFastVal(int(a + b))
+			return fastIntVal(a + b)
 		}
 		return fastVal{}
 	case exprPrintf:
@@ -1173,12 +1698,146 @@ func evalExpr(e *fastExpr, root, dot fastVal, vars []fastVal) fastVal {
 			fargs[i] = evalExpr(e.args[i], root, dot, vars).toAny()
 		}
 		return unpackFastVal(fmt.Sprint(fargs...))
+	case exprDate:
+		fn := functions["date"].(func(any) string)
+		return unpackFastVal(fn(evalExpr(e.args[0], root, dot, vars).toAny()))
+	case exprJSTime:
+		fn := functions["jsTime"].(func(any) string)
+		return unpackFastVal(fn(evalExpr(e.args[0], root, dot, vars).toAny()))
+	case exprSlug:
+		s := valAsString(evalExpr(e.args[0], root, dot, vars))
+		if len(s) == 0 {
+			return unpackFastVal("")
+		}
+		res, err := ToSlug(s)
+		if err != nil {
+			return unpackFastVal("")
+		}
+		return unpackFastVal(res)
+	case exprTruncate:
+		v := evalExpr(e.args[0], root, dot, vars).toAny()
+		sz, ok := valAsInt64(evalExpr(e.args[1], root, dot, vars))
+		if !ok {
+			return unpackFastVal(v)
+		}
+		if s, isStr := v.(string); isStr && len(s) > int(sz) {
+			return unpackFastVal(s[:int(sz)] + "...")
+		}
+		return unpackFastVal(v)
+	case exprUUID:
+		uuid, _ := GenerateUUID()
+		return unpackFastVal(template.HTML(uuid))
+	case exprCSRFToken:
+		req, _ := evalExpr(e.args[0], root, dot, vars).toAny().(*http.Request)
+		if req != nil {
+			if csrf, _ := req.Cookie("csrf_token"); csrf != nil {
+				return unpackFastVal(template.HTML(fmt.Sprintf("   <input type=\"hidden\" id=\"csrf_token\" value=\"%s\">   ", csrf.Value)))
+			}
+		}
+		return unpackFastVal(template.HTML(""))
+	case exprCustomFunc:
+		return invokeReflectFunc(e.customFn, e.args, root, dot, vars)
+	case exprCall:
+		fnVal := evalExpr(e.args[0], root, dot, vars).toAny()
+		if fnVal == nil {
+			return fastVal{}
+		}
+		rv := reflect.ValueOf(fnVal)
+		if rv.Kind() != reflect.Func {
+			return fastVal{}
+		}
+		return invokeReflectFunc(rv, e.args[1:], root, dot, vars)
+	case exprMethodCall:
+		rcv := evalExpr(e.base, root, dot, vars).toAny()
+		if rcv == nil {
+			return fastVal{}
+		}
+		// Zero-reflection fast path for time.Time.Format(layout).
+		if e.methodName == "Format" && len(e.args) == 1 {
+			if tm, ok := rcv.(time.Time); ok {
+				return unpackFastVal(tm.Format(valAsString(evalExpr(e.args[0], root, dot, vars))))
+			}
+			if tm, ok := rcv.(*time.Time); ok && tm != nil {
+				return unpackFastVal(tm.Format(valAsString(evalExpr(e.args[0], root, dot, vars))))
+			}
+		}
+		rv := reflect.ValueOf(rcv)
+		m := rv.MethodByName(e.methodName)
+		if !m.IsValid() {
+			return fastVal{}
+		}
+		return invokeReflectFunc(m, e.args, root, dot, vars)
 	default:
 		return fastVal{}
 	}
 }
 
+func invokeReflectFunc(fn reflect.Value, argExprs []*fastExpr, root, dot fastVal, vars []fastVal) fastVal {
+	ft := fn.Type()
+	numOut := ft.NumOut()
+	if numOut != 1 && !(numOut == 2 && ft.Out(1).Implements(typeError)) {
+		return fastVal{}
+	}
+	variadic := ft.IsVariadic()
+	if variadic {
+		if len(argExprs) < ft.NumIn()-1 {
+			return fastVal{}
+		}
+	} else if len(argExprs) != ft.NumIn() {
+		return fastVal{}
+	}
+	in := make([]reflect.Value, len(argExprs))
+	for i, arg := range argExprs {
+		v := evalExpr(arg, root, dot, vars).toAny()
+		var expectedType reflect.Type
+		if variadic && i >= ft.NumIn()-1 {
+			expectedType = ft.In(ft.NumIn() - 1).Elem()
+		} else {
+			expectedType = ft.In(i)
+		}
+		if v == nil {
+			in[i] = reflect.Zero(expectedType)
+			continue
+		}
+		rv := reflect.ValueOf(v)
+		if rv.Type().AssignableTo(expectedType) {
+			in[i] = rv
+		} else if rv.Type().ConvertibleTo(expectedType) {
+			in[i] = rv.Convert(expectedType)
+		} else {
+			return fastVal{}
+		}
+	}
+	out := fn.Call(in)
+	if numOut == 2 && !out[1].IsNil() {
+		return fastVal{}
+	}
+	return unpackFastVal(out[0].Interface())
+}
+
 func valAsString(fv fastVal) string {
+	if fv.isInt {
+		var buf [20]byte
+		i := len(buf)
+		n := fv.intVal
+		neg := n < 0
+		if neg {
+			n = -n
+		}
+		for {
+			i--
+			buf[i] = byte('0' + n%10)
+			n /= 10
+			if n == 0 {
+				break
+			}
+		}
+		if neg {
+			i--
+			buf[i] = '-'
+		}
+		return string(buf[i:])
+	}
 	if fv.ft != nil && fv.ft.kind == reflect.String && fv.ptr != nil && !fv.ft.direct {
 		return *(*string)(fv.ptr)
 	}
@@ -1189,6 +1848,9 @@ func valAsString(fv fastVal) string {
 }
 
 func valAsInt64(fv fastVal) (int64, bool) {
+	if fv.isInt {
+		return fv.intVal, true
+	}
 	if fv.ft == nil {
 		return 0, false
 	}
@@ -1223,6 +1885,9 @@ func valAsInt64(fv fastVal) (int64, bool) {
 
 func evalEqual(a, b fastVal) bool {
 	// Zero-alloc fast paths for string, int, bool.
+	if a.isInt && b.isInt {
+		return a.intVal == b.intVal
+	}
 	if a.ft != nil && b.ft != nil && a.ptr != nil && b.ptr != nil && !a.ft.direct && !b.ft.direct {
 		if a.ft.kind == reflect.String && b.ft.kind == reflect.String {
 			return *(*string)(a.ptr) == *(*string)(b.ptr)
