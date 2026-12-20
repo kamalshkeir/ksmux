@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -60,7 +61,7 @@ type RouterConfig struct {
 
 type state struct {
 	withDocs            bool
-	corsEnabled         bool
+	corsEnabled         atomic.Bool
 	swagFound           bool
 	generateSwaggerJson bool
 	generateGoComments  bool
@@ -551,7 +552,7 @@ func (r *Router) Handle(method, path string, handler Handler, origines ...string
 	route.Method = method
 	route.Pattern = path
 	route.Handler = handler
-	if r.state.corsEnabled && len(origines) > 0 {
+	if r.state.corsEnabled.Load() && len(origines) > 0 {
 		route.Origines = strings.Join(origines, ",")
 	}
 	if r.state.withDocs && !strings.Contains(path, "*") && method != "WS" && method != "SSE" {
@@ -704,8 +705,8 @@ func (router *Router) WithDocs(genJsonDocs bool, genGoDocs ...bool) *Router {
 
 // EnableDomainCheck enable only the domain check from ksmux methods Get,Post,... (does not add cors middleware)
 func (router *Router) EnableDomainCheck() {
-	if !router.state.corsEnabled {
-		router.state.corsEnabled = true
+	if !router.state.corsEnabled.Load() {
+		router.state.corsEnabled.Store(true)
 	}
 }
 
@@ -749,7 +750,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 	if root := r.trees[req.Method]; root != nil {
 		if handler, ps, _, origines := root.getHandler(path, r.getParams); handler != nil {
-			if r.state.corsEnabled && origines != "" && !strings.Contains(origines, "*") && !originAllowed(origines, req.Header.Get("Origin")) {
+			if r.state.corsEnabled.Load() && origines != "" && !strings.Contains(origines, "*") && !originAllowed(origines, req.Header.Get("Origin")) {
 				http.Error(w,
 					http.StatusText(http.StatusForbidden),
 					http.StatusForbidden,

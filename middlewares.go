@@ -20,24 +20,20 @@ func Gzip() func(http.Handler) http.Handler {
 }
 
 func BasicAuth(ksmuxHandlerFunc Handler, user, pass string) Handler {
+	emptyCreds := user == "" || pass == ""
+	expectedUsernameHash := sha256.Sum256([]byte(user))
+	expectedPasswordHash := sha256.Sum256([]byte(pass))
 	return func(c *Context) {
-		username, password, ok := c.Request.BasicAuth()
-		if ok {
-			usernameHash := sha256.Sum256([]byte(username))
-			passwordHash := sha256.Sum256([]byte(password))
-			if user == "" || pass == "" {
-				c.ResponseWriter.Header().Set("WWW-Authenticate", `Basic realm="restricted", charset="UTF-8"`)
-				http.Error(c.ResponseWriter, "Unauthorized", http.StatusUnauthorized)
-				return
-			}
-			expectedUsernameHash := sha256.Sum256([]byte(user))
-			expectedPasswordHash := sha256.Sum256([]byte(pass))
-			usernameMatch := (subtle.ConstantTimeCompare(usernameHash[:], expectedUsernameHash[:]) == 1)
-			passwordMatch := (subtle.ConstantTimeCompare(passwordHash[:], expectedPasswordHash[:]) == 1)
-
-			if usernameMatch && passwordMatch {
-				ksmuxHandlerFunc(c)
-				return
+		if !emptyCreds {
+			if username, password, ok := c.Request.BasicAuth(); ok {
+				usernameHash := sha256.Sum256([]byte(username))
+				passwordHash := sha256.Sum256([]byte(password))
+				usernameMatch := subtle.ConstantTimeCompare(usernameHash[:], expectedUsernameHash[:]) == 1
+				passwordMatch := subtle.ConstantTimeCompare(passwordHash[:], expectedPasswordHash[:]) == 1
+				if usernameMatch && passwordMatch {
+					ksmuxHandlerFunc(c)
+					return
+				}
 			}
 		}
 		c.ResponseWriter.Header().Set("WWW-Authenticate", `Basic realm="restricted", charset="UTF-8"`)
@@ -116,18 +112,18 @@ type CorsConfig struct {
 }
 
 // Cors returns a CORS middleware with the specified allowed origins.
-// If no origins are provided or "*" is included, all origins are permitted.
+// Calling Cors() with no origins permits all origins without credentials.
 var Cors = func(allowed ...string) func(http.Handler) http.Handler {
 	return CorsWithConfig(CorsConfig{
 		AllowedOrigins:   allowed,
-		AllowCredentials: true,
+		AllowCredentials: len(allowed) > 0,
 	})
 }
 
 // CorsWithConfig returns a CORS middleware with customizable options.
 func CorsWithConfig(cfg CorsConfig) func(http.Handler) http.Handler {
 	if firstRouter != nil {
-		firstRouter.state.corsEnabled = true
+		firstRouter.state.corsEnabled.Store(true)
 	}
 
 	allowAll := len(cfg.AllowedOrigins) == 0
@@ -163,8 +159,8 @@ func CorsWithConfig(cfg CorsConfig) func(http.Handler) http.Handler {
 
 	return func(h http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if firstRouter != nil && !firstRouter.state.corsEnabled {
-				firstRouter.state.corsEnabled = true
+			if firstRouter != nil && !firstRouter.state.corsEnabled.Load() {
+				firstRouter.state.corsEnabled.Store(true)
 			}
 
 			origin := r.Header.Get("Origin")
@@ -172,7 +168,7 @@ func CorsWithConfig(cfg CorsConfig) func(http.Handler) http.Handler {
 
 			if allowAll {
 				originAllowed = true
-				if origin != "" {
+				if origin != "" && cfg.AllowCredentials {
 					w.Header().Set("Access-Control-Allow-Origin", origin)
 				} else {
 					w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -270,6 +266,10 @@ func (r *StatusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return nil, nil, fmt.Errorf("LOGS MIDDLEWARE: http.Hijacker interface is not supported")
 }
 
+func (r *StatusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
 // Add this variable near the top with other vars
 var tracingIgnored = []string{"/metrics", "sw.js", "favicon", "/static/", "/sse/", "/ws/", "/wss/"}
 
@@ -322,8 +322,8 @@ func TracingMiddleware(next http.Handler) http.Handler {
 			// Create new context with span
 			r = r.WithContext(ctx)
 
-			// Wrap ResponseWriter to capture status code
-			wrappedWriter := &responseWriterWithStatus{ResponseWriter: w}
+			// Wrap ResponseWriter to capture status code (default 200 for implicit WriteHeader)
+			wrappedWriter := &responseWriterWithStatus{ResponseWriter: w, status: http.StatusOK}
 			w = wrappedWriter
 
 			// Execute handler
@@ -367,4 +367,8 @@ func (rw *responseWriterWithStatus) Push(target string, opts *http.PushOptions) 
 		return p.Push(target, opts)
 	}
 	return http.ErrNotSupported
+}
+
+func (rw *responseWriterWithStatus) Unwrap() http.ResponseWriter {
+	return rw.ResponseWriter
 }

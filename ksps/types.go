@@ -137,6 +137,7 @@ type ackRequest struct {
 	ackCh     chan AckResponse
 	clientIDs []string        // clients qui doivent répondre
 	received  map[string]bool // clientID -> ack reçu
+	closed    bool
 	mu        sync.RWMutex
 }
 

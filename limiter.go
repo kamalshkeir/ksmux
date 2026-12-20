@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/kamalshkeir/kmap"
@@ -23,7 +24,14 @@ const (
 
 type limiterClient struct {
 	limiter  *rate.Limiter
-	lastSeen time.Time
+	lastSeen atomic.Int64 // unix nano
+}
+
+type compiledPathConfig struct {
+	exact     string
+	re        *regexp.Regexp
+	rateEvery time.Duration
+	burstsN   int
 }
 
 var (
@@ -54,18 +62,39 @@ type ConfigLimiter struct {
 	PathConfigs    []PathConfig     // Path-specific configurations
 }
 
-func getPathConfig(path string, configs []PathConfig) *PathConfig {
+func compilePathConfigs(configs []PathConfig) []compiledPathConfig {
+	if len(configs) == 0 {
+		return nil
+	}
+	out := make([]compiledPathConfig, 0, len(configs))
 	for _, conf := range configs {
-		if conf.Pattern == path {
-			return &conf
+		cc := compiledPathConfig{
+			rateEvery: conf.RateEvery,
+			burstsN:   conf.BurstsN,
 		}
-		// Handle wildcard patterns
 		if strings.Contains(conf.Pattern, "*") {
-			pattern := strings.ReplaceAll(conf.Pattern, "*", ".*")
-			matched, err := regexp.MatchString("^"+pattern+"$", path)
-			if err == nil && matched {
-				return &conf
+			pattern := "^" + strings.ReplaceAll(regexp.QuoteMeta(conf.Pattern), `\*`, ".*") + "$"
+			if re, err := regexp.Compile(pattern); err == nil {
+				cc.re = re
+				out = append(out, cc)
 			}
+			continue
+		}
+		cc.exact = conf.Pattern
+		out = append(out, cc)
+	}
+	return out
+}
+
+func matchPathConfig(path string, configs []compiledPathConfig) *compiledPathConfig {
+	for i := range configs {
+		cc := &configs[i]
+		if cc.re != nil {
+			if cc.re.MatchString(path) {
+				return cc
+			}
+		} else if cc.exact == path {
+			return cc
 		}
 	}
 	return nil
@@ -112,26 +141,34 @@ func Limiter(conf *ConfigLimiter) func(http.Handler) http.Handler {
 		if conf.Message == "" {
 			conf.Message = defMessage
 		}
-		if conf.OnLimitReached == nil {
-			conf.OnLimitReached = func(c *Context) {
-				c.Status(http.StatusTooManyRequests).Text(conf.Message)
-			}
+	}
+	if conf.OnLimitReached == nil {
+		msg := conf.Message
+		conf.OnLimitReached = func(c *Context) {
+			c.Status(http.StatusTooManyRequests).Text(msg)
 		}
 	}
 
+	compiledPaths := compilePathConfigs(conf.PathConfigs)
 	ticker := time.NewTicker(conf.CheckEvery)
 
 	limiterQuit = make(chan struct{})
 	go func() {
+		var expired []string
 		for {
 			select {
 			case <-ticker.C:
+				cutoff := time.Now().Add(-conf.BlockDuration).UnixNano()
+				expired = expired[:0]
 				limited.Range(func(key string, value *limiterClient) bool {
-					if time.Since(value.lastSeen) > conf.BlockDuration {
-						go limited.Delete(key)
+					if value.lastSeen.Load() < cutoff {
+						expired = append(expired, key)
 					}
 					return true
 				})
+				for _, key := range expired {
+					limited.Delete(key)
+				}
 			case <-limiterQuit:
 				ticker.Stop()
 				return
@@ -147,30 +184,30 @@ func Limiter(conf *ConfigLimiter) func(http.Handler) http.Handler {
 				return
 			}
 
-			var ll *rate.Limiter
 			rateEvery := conf.RateEvery
 			burstsN := conf.BurstsN
 
-			// Check for path-specific configuration
-			if len(conf.PathConfigs) > 0 {
-				if pathConf := getPathConfig(c.Request.URL.Path, conf.PathConfigs); pathConf != nil {
-					rateEvery = pathConf.RateEvery
-					burstsN = pathConf.BurstsN
+			if len(compiledPaths) > 0 {
+				if pathConf := matchPathConfig(c.Request.URL.Path, compiledPaths); pathConf != nil {
+					rateEvery = pathConf.rateEvery
+					burstsN = pathConf.burstsN
 				}
 			}
 
-			if lim, found := limited.Get(key); !found {
-				ll = rate.NewLimiter(rate.Every(rateEvery), burstsN)
+			now := time.Now().UnixNano()
+			var lim *limiterClient
+			var found bool
+			if lim, found = limited.Get(key); !found {
+				lim = &limiterClient{
+					limiter: rate.NewLimiter(rate.Every(rateEvery), burstsN),
+				}
+				lim.lastSeen.Store(now)
+				limited.Set(key, lim)
 			} else {
-				ll = lim.limiter
+				lim.lastSeen.Store(now)
 			}
 
-			limited.Set(key, &limiterClient{
-				limiter:  ll,
-				lastSeen: time.Now(),
-			})
-
-			if !ll.Allow() {
+			if !lim.limiter.Allow() {
 				conf.OnLimitReached(c)
 				return
 			}

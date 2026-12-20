@@ -346,17 +346,13 @@ func TestFastTemplateFallback(t *testing.T) {
 func TestBeforeRenderHtmlWithPooledNilMap(t *testing.T) {
 	const hookName = "test-pooled-hook"
 	BeforeRenderHtml(hookName, func(c *Context, data *map[string]any) {
+		if c.Request.URL.Query().Get("swap") == "1" {
+			*data = map[string]any{"Global": "swapped"}
+			return
+		}
 		(*data)["Global"] = "from-hook"
 	})
 	defer beforeRenderHtml.Delete(hookName)
-
-	const swapHook = "test-swap-hook"
-	BeforeRenderHtml(swapHook, func(c *Context, data *map[string]any) {
-		if c.Request.URL.Query().Get("swap") == "1" {
-			*data = map[string]any{"Global": "swapped"}
-		}
-	})
-	defer beforeRenderHtml.Delete(swapHook)
 
 	tmpl := template.Must(template.New("pool_test.html").Funcs(functions).Parse(`<p>{{.Global}}</p>`))
 	cachedTemplates.Set("pool_test.html", tmpl)
@@ -387,6 +383,83 @@ func TestBeforeRenderHtmlWithPooledNilMap(t *testing.T) {
 		if rec.Body.String() != q.want {
 			t.Fatalf("url=%s got %q, want %q", q.url, rec.Body.String(), q.want)
 		}
+	}
+}
+
+func TestContextHtmlDataParityAndFallback(t *testing.T) {
+	type page struct {
+		Title string
+		Items []ftItem
+	}
+	data := &page{
+		Title: `Demo <tag> & "q"`,
+		Items: []ftItem{{ID: 1, Name: "One"}, {ID: 2, Name: "Two"}},
+	}
+
+	fastTmpl := template.Must(template.New("hd_fast.html").Funcs(functions).Parse(`<h1>{{.Title}}</h1><ul>{{range .Items}}<li data-id="{{.ID}}">{{.Name}}</li>{{end}}</ul>`))
+	cachedTemplates.Set("hd_fast.html", fastTmpl)
+	ft, ok := compileFastTemplate(fastTmpl)
+	if !ok {
+		t.Fatal("expected hd_fast.html to compile fast")
+	}
+	cachedFastTemplates.Set("hd_fast.html", ft)
+	defer cachedTemplates.Delete("hd_fast.html")
+	defer cachedFastTemplates.Delete("hd_fast.html")
+
+	fbTmpl := template.Must(template.New("hd_fb.html").Funcs(functions).Parse(`<script>const x = {{.Title}};</script>`))
+	cachedTemplates.Set("hd_fb.html", fbTmpl)
+	cachedFastTemplates.Delete("hd_fb.html")
+	defer cachedTemplates.Delete("hd_fb.html")
+
+	r := New()
+	r.Get("/fast", func(c *Context) {
+		c.HtmlData("hd_fast.html", data)
+	})
+	r.Get("/html", func(c *Context) {
+		c.Html("hd_fast.html", map[string]any{"Title": data.Title, "Items": data.Items})
+	})
+	r.Get("/fallback", func(c *Context) {
+		c.HtmlData("hd_fb.html", data)
+	})
+	r.Get("/gzipped", func(c *Context) {
+		c.SetHeader("Content-Encoding", "gzip")
+		c.HtmlData("hd_fast.html", data)
+	})
+	r.Get("/missing", func(c *Context) {
+		c.HtmlData("does_not_exist.html", data)
+	})
+
+	recFast := httptest.NewRecorder()
+	r.ServeHTTP(recFast, httptest.NewRequest(http.MethodGet, "/fast", nil))
+	recHTML := httptest.NewRecorder()
+	r.ServeHTTP(recHTML, httptest.NewRequest(http.MethodGet, "/html", nil))
+
+	if recFast.Body.String() != recHTML.Body.String() {
+		t.Fatalf("HtmlData body mismatch:\n got=%q\nwant=%q", recFast.Body.String(), recHTML.Body.String())
+	}
+	if recFast.Header().Get("Content-Type") != "text/html; charset=utf-8" {
+		t.Fatalf("unexpected Content-Type: %q", recFast.Header().Get("Content-Type"))
+	}
+	if recFast.Header().Get("Content-Length") != recHTML.Header().Get("Content-Length") {
+		t.Fatalf("Content-Length mismatch: %q vs %q", recFast.Header().Get("Content-Length"), recHTML.Header().Get("Content-Length"))
+	}
+
+	recFB := httptest.NewRecorder()
+	r.ServeHTTP(recFB, httptest.NewRequest(http.MethodGet, "/fallback", nil))
+	if recFB.Code != http.StatusOK || !strings.Contains(recFB.Body.String(), "const x =") {
+		t.Fatalf("fallback failed: code=%d body=%q", recFB.Code, recFB.Body.String())
+	}
+
+	recGZ := httptest.NewRecorder()
+	r.ServeHTTP(recGZ, httptest.NewRequest(http.MethodGet, "/gzipped", nil))
+	if got := recGZ.Header().Get("Content-Length"); got != "" {
+		t.Fatalf("expected no Content-Length when Content-Encoding is set, got %q", got)
+	}
+
+	recMiss := httptest.NewRecorder()
+	r.ServeHTTP(recMiss, httptest.NewRequest(http.MethodGet, "/missing", nil))
+	if recMiss.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 for missing template, got %d", recMiss.Code)
 	}
 }
 

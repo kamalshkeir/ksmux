@@ -5,6 +5,7 @@ import (
 	"html/template"
 	"net/http"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1405,6 +1406,30 @@ func (ft *fastTemplate) render(rootData any) *fastVMState {
 
 		case opEmit:
 			dot := vm.dots[len(vm.dots)-1]
+			if inst.mode == emitHTML && inst.expr.kind == exprField && inst.expr.base == nil && len(inst.expr.steps) == 1 &&
+				dot.ft != nil && dot.ft.kind == reflect.Struct && dot.ptr != nil && !dot.ft.direct {
+				step := &inst.expr.steps[0]
+				if ce := step.ic.Load(); ce != nil && ce.owner == dot.ft {
+					fp := unsafe.Add(dot.ptr, ce.offset)
+					if !ce.ft.direct && !ce.ft.isStringer {
+						switch ce.ft.kind {
+						case reflect.String:
+							if ce.ft.isTemplateHTML {
+								buf = append(buf, (*(*string)(fp))...)
+							} else {
+								buf = appendEscapedHTML(buf, *(*string)(fp))
+							}
+							continue
+						case reflect.Int:
+							buf = strconv.AppendInt(buf, int64(*(*int)(fp)), 10)
+							continue
+						case reflect.Int64:
+							buf = strconv.AppendInt(buf, *(*int64)(fp), 10)
+							continue
+						}
+					}
+				}
+			}
 			val := evalExpr(inst.expr, root, dot, vm.vars)
 			switch inst.mode {
 			case emitHTML:

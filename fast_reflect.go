@@ -46,7 +46,7 @@ type fastType struct {
 }
 
 type fieldCacheEntry struct {
-	rtype  uintptr
+	owner  *fastType
 	offset uintptr
 	ft     *fastType
 }
@@ -300,15 +300,15 @@ func (fv fastVal) lookupField(name string, ic *atomic.Pointer[fieldCacheEntry]) 
 
 	// Fast path 2: direct struct memory access with optional inline cache.
 	if fv.ft.kind == reflect.Struct && fv.ptr != nil && !fv.ft.direct {
-		if ic != nil && fv.ft.rtype != 0 {
-			if c := ic.Load(); c != nil && c.rtype == fv.ft.rtype {
+		if ic != nil {
+			if c := ic.Load(); c != nil && c.owner == fv.ft {
 				return derefFieldPtr(unsafe.Add(fv.ptr, c.offset), c.ft), true
 			}
 		}
 		if f, ok := fv.ft.fields[name]; ok && !f.embeddedPtr {
-			if ic != nil && fv.ft.rtype != 0 {
+			if ic != nil {
 				ic.Store(&fieldCacheEntry{
-					rtype:  fv.ft.rtype,
+					owner:  fv.ft,
 					offset: f.offset,
 					ft:     f.ft,
 				})

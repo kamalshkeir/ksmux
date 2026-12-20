@@ -38,6 +38,11 @@ var dataMapPool = sync.Pool{
 	},
 }
 
+var (
+	htmlContentTypeHeader = []string{"text/html; charset=utf-8"}
+	jsonContentTypeHeader = []string{"application/json"}
+)
+
 type ContextKey string
 
 func init() {
@@ -169,7 +174,7 @@ func isSecureRequest(r *http.Request) bool {
 func (c *Context) SetCookie(key, value string, maxAge ...time.Duration) {
 	secure := isSecureRequest(c.Request)
 	sameSite := COOKIES_SameSite
-	if firstRouter != nil && firstRouter.state.corsEnabled && secure {
+	if firstRouter != nil && firstRouter.state.corsEnabled.Load() && secure {
 		sameSite = http.SameSiteNoneMode
 	}
 	var ma int
@@ -213,7 +218,7 @@ func (c *Context) GetCookie(key string) (string, error) {
 func (c *Context) DeleteCookie(key string) {
 	secure := isSecureRequest(c.Request)
 	sameSite := COOKIES_SameSite
-	if firstRouter != nil && firstRouter.state.corsEnabled && secure {
+	if firstRouter != nil && firstRouter.state.corsEnabled.Load() && secure {
 		sameSite = http.SameSiteNoneMode
 	}
 	http.SetCookie(c.ResponseWriter, &http.Cookie{
@@ -255,14 +260,13 @@ func (c *Context) QueryParam(name string) string {
 
 // Json return json to the client
 func (c *Context) Json(data any) {
-	c.SetHeader("Content-Type", "application/json")
+	c.ResponseWriter.Header()["Content-Type"] = jsonContentTypeHeader
 	if c.status == 0 {
-		c.status = 200
+		c.status = http.StatusOK
 	}
 	c.SetStatus(c.status)
 
-	enc := jsonencdec.DefaultNewEncoder(c.ResponseWriter)
-	err := enc.Encode(data)
+	err := jsonencdec.DefaultNewEncoder(c.ResponseWriter).Encode(data)
 	lg.CheckError(err)
 }
 
@@ -278,6 +282,64 @@ func (c *Context) JsonIndent(data any) {
 	if !lg.CheckError(err) {
 		_, err = c.ResponseWriter.Write(by)
 		lg.CheckError(err)
+	}
+}
+
+func (c *Context) writeHTMLResponse(buf []byte) {
+	h := c.ResponseWriter.Header()
+	h["Content-Type"] = htmlContentTypeHeader
+	if h.Get("Content-Encoding") == "" {
+		c.SetHeader("Content-Length", strconv.Itoa(len(buf)))
+	}
+	if c.status == 0 {
+		c.status = http.StatusOK
+	}
+	c.SetStatus(c.status)
+
+	_, err := c.ResponseWriter.Write(buf)
+	lg.CheckError(err)
+}
+
+// HtmlData renders template_name directly from a typed value (e.g. a struct
+// pointer) without allocating a map[string]any or running BeforeRenderHtml
+// hooks (which require *map[string]any). It shares the exact same fast
+// bytecode engine, headers, Content-Length handling, status code, and
+// html/template fallback behavior as Html.
+func (c *Context) HtmlData(template_name string, data any) {
+	if ft, ok := cachedFastTemplates.Get(template_name); ok {
+		vm := ft.render(data)
+		c.writeHTMLResponse(vm.buf)
+		releaseFastVM(vm)
+		return
+	}
+
+	tmpl, ok := cachedTemplates.Get(template_name)
+	if !ok {
+		c.status = http.StatusInternalServerError
+		lg.Error("template not found in cache", "template", template_name)
+		http.Error(c.ResponseWriter, fmt.Sprintf("template %s not found", template_name), c.status)
+		return
+	}
+
+	buff := htmlBufPool.Get().(*bytes.Buffer)
+	buff.Reset()
+
+	err := tmpl.Execute(buff, data)
+	if lg.CheckError(err) {
+		if buff.Cap() <= maxHTMLBufCap {
+			buff.Reset()
+			htmlBufPool.Put(buff)
+		}
+		c.status = http.StatusInternalServerError
+		lg.Error("could not render", "err", err, "temp", template_name)
+		http.Error(c.ResponseWriter, fmt.Sprintf("could not render %s : %v", template_name, err), c.status)
+		return
+	}
+
+	c.writeHTMLResponse(buff.Bytes())
+	if buff.Cap() <= maxHTMLBufCap {
+		buff.Reset()
+		htmlBufPool.Put(buff)
 	}
 }
 
@@ -302,20 +364,8 @@ func (c *Context) Html(template_name string, data map[string]any) {
 			dataMapPool.Put(pooledMap)
 		}
 
-		c.SetHeader("Content-Type", "text/html; charset=utf-8")
-		if c.ResponseWriter.Header().Get("Content-Encoding") == "" {
-			c.SetHeader("Content-Length", strconv.Itoa(len(vm.buf)))
-		}
-		if c.status == 0 {
-			c.status = 200
-		}
-		c.SetStatus(c.status)
-
-		_, err := c.ResponseWriter.Write(vm.buf)
+		c.writeHTMLResponse(vm.buf)
 		releaseFastVM(vm)
-		if lg.CheckError(err) {
-			return
-		}
 		return
 	}
 
@@ -352,22 +402,10 @@ func (c *Context) Html(template_name string, data map[string]any) {
 		return
 	}
 
-	c.SetHeader("Content-Type", "text/html; charset=utf-8")
-	if c.ResponseWriter.Header().Get("Content-Encoding") == "" {
-		c.SetHeader("Content-Length", strconv.Itoa(buff.Len()))
-	}
-	if c.status == 0 {
-		c.status = 200
-	}
-	c.SetStatus(c.status)
-
-	_, err = c.ResponseWriter.Write(buff.Bytes())
+	c.writeHTMLResponse(buff.Bytes())
 	if buff.Cap() <= maxHTMLBufCap {
 		buff.Reset()
 		htmlBufPool.Put(buff)
-	}
-	if lg.CheckError(err) {
-		return
 	}
 }
 

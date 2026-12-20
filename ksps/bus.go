@@ -542,6 +542,7 @@ func (ps *Bus) unsubscribeWebSocket(clientID, topic string) {
 // processTopicEvents - Drainage final garanti
 func (ps *Bus) processTopicEvents(topicData *dataTopic) {
 	events := make([]any, 0, 32)
+	subs := make([]weak.Pointer[subscriber], 0, 16)
 
 	closeOnce := sync.Once{}
 	stopProcessor := func() {
@@ -573,12 +574,12 @@ func (ps *Bus) processTopicEvents(topicData *dataTopic) {
 		select {
 		case <-ps.done:
 			if len(events) > 0 {
-				ps.dispatchBatch(topicData, events)
+				subs = ps.dispatchBatch(topicData, events, subs)
 			}
 			return
 		case <-topicData.stopCh:
 			if len(events) > 0 {
-				ps.dispatchBatch(topicData, events)
+				subs = ps.dispatchBatch(topicData, events, subs)
 			}
 			return
 
@@ -606,20 +607,21 @@ func (ps *Bus) processTopicEvents(topicData *dataTopic) {
 			}
 
 		process:
-			ps.dispatchBatch(topicData, events)
+			subs = ps.dispatchBatch(topicData, events, subs)
 			events = events[:0]
 		}
 	}
 }
 
-// dispatchBatch - Dispatch standard (utilise les abonnés actuels)
-func (ps *Bus) dispatchBatch(topicData *dataTopic, events []any) {
+// dispatchBatch reuses dst across batches from the single per-topic processor
+// goroutine to avoid allocating a subscriber snapshot slice per batch.
+func (ps *Bus) dispatchBatch(topicData *dataTopic, events []any, dst []weak.Pointer[subscriber]) []weak.Pointer[subscriber] {
 	topicData.mu.RLock()
-	subscribers := make([]weak.Pointer[subscriber], len(topicData.subscribers))
-	copy(subscribers, topicData.subscribers)
+	dst = append(dst[:0], topicData.subscribers...)
 	topicData.mu.RUnlock()
 
-	ps.dispatchBatchWithSubs(topicData, events, subscribers)
+	ps.dispatchBatchWithSubs(topicData, events, dst)
+	return dst
 }
 
 // dispatchBatchWithSubs - Dispatch avec une liste d'abonnés spécifique (utilisé pour drainage)
@@ -974,17 +976,14 @@ func (ps *Bus) handleAck(ackResp AckResponse) {
 		ackReq.received[ackResp.ClientID] = true
 		ackReq.remaining.Add(-1)
 	}
-	ackReq.mu.Unlock()
-
-	// Envoyer la réponse dans le channel de manière sécurisée (contre channel fermé)
-	func() {
-		defer func() { recover() }()
+	if !ackReq.closed {
 		select {
 		case ackReq.ackCh <- ackResp:
 		default:
 			// Channel plein, on drop
 		}
-	}()
+	}
+	ackReq.mu.Unlock()
 }
 
 // generateAckID - Génère un ID unique pour ACK
@@ -1009,7 +1008,12 @@ func (ps *Bus) ackCleanupWorker() {
 			for ackID, ackReq := range ps.ackRequests {
 				if now.Sub(ackReq.timestamp) > ackReq.timeout {
 					delete(ps.ackRequests, ackID)
-					close(ackReq.ackCh)
+					ackReq.mu.Lock()
+					if !ackReq.closed {
+						ackReq.closed = true
+						close(ackReq.ackCh)
+					}
+					ackReq.mu.Unlock()
 				}
 			}
 
@@ -1023,7 +1027,12 @@ func (ps *Bus) cancelAck(ackID string) {
 	ps.ackMu.Lock()
 	if ackReq, ok := ps.ackRequests[ackID]; ok {
 		delete(ps.ackRequests, ackID)
-		close(ackReq.ackCh)
+		ackReq.mu.Lock()
+		if !ackReq.closed {
+			ackReq.closed = true
+			close(ackReq.ackCh)
+		}
+		ackReq.mu.Unlock()
 	}
 	ps.ackMu.Unlock()
 }
