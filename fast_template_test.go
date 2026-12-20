@@ -343,50 +343,176 @@ func TestFastTemplateFallback(t *testing.T) {
 	}
 }
 
-func TestBeforeRenderHtmlWithPooledNilMap(t *testing.T) {
-	const hookName = "test-pooled-hook"
-	BeforeRenderHtml(hookName, func(c *Context, data *map[string]any) {
-		if c.Request.URL.Query().Get("swap") == "1" {
-			*data = map[string]any{"Global": "swapped"}
-			return
-		}
-		(*data)["Global"] = "from-hook"
-	})
-	defer beforeRenderHtml.Delete(hookName)
-
-	tmpl := template.Must(template.New("pool_test.html").Funcs(functions).Parse(`<p>{{.Global}}</p>`))
-	cachedTemplates.Set("pool_test.html", tmpl)
-	ft, ok := compileFastTemplate(tmpl)
-	if !ok {
-		t.Fatal("expected pool_test.html to compile fast")
+func TestBeforeRenderHtmlFastAndFallback(t *testing.T) {
+	type docUser struct {
+		Name string
 	}
-	cachedFastTemplates.Set("pool_test.html", ft)
-	defer cachedTemplates.Delete("pool_test.html")
-	defer cachedFastTemplates.Delete("pool_test.html")
+	type appGlobals struct {
+		Request     *http.Request
+		DocUser     *docUser
+		IsDoc       bool
+		HasAIAccess bool
+		Shared      string
+		Secret      string
+	}
+	type extraGlobals struct {
+		KormVersion string
+	}
+	type reqOnlyGlobals struct {
+		OnlyReq *http.Request
+	}
+	type pageBase struct {
+		Title string
+		Items []ftItem
+	}
+	type pageOverride struct {
+		Title  string
+		Shared string
+		Items  []ftItem
+	}
 
+	const (
+		hookApp  = "test-struct-app"
+		hookKorm = "test-struct-korm"
+		hookReq  = "test-struct-reqonly"
+	)
+	BeforeRenderHtml(hookApp, func(c *Context, g *appGlobals) {
+		g.Request = c.Request
+		g.Shared = "from-global"
+		if c.Request.URL.Query().Get("doc") == "1" {
+			g.IsDoc = true
+			g.HasAIAccess = true
+			g.DocUser = &docUser{Name: "Kamal"}
+			g.Secret = "set-only-for-doc"
+		}
+	})
+	BeforeRenderHtml(hookKorm, func(c *Context, g *extraGlobals) {
+		g.KormVersion = "korm-v1"
+	})
+	BeforeRenderHtml(hookReq, func(c *Context, g *reqOnlyGlobals) {
+		g.OnlyReq = c.Request
+	})
+	defer deleteBeforeRenderHtml(hookApp)
+	defer deleteBeforeRenderHtml(hookKorm)
+	defer deleteBeforeRenderHtml(hookReq)
+
+	srcFast := `<div>{{.Title}}|{{.Shared}}|{{.KormVersion}}|{{.Secret}}|{{.OnlyReq.URL.Path}}|{{if .IsDoc}}{{.DocUser.Name}}{{end}}{{range .Items}}[{{.Name}}:{{$.HasAIAccess}}]{{end}}</div>`
+	fastTmpl := template.Must(template.New("struct_fast.html").Funcs(functions).Parse(srcFast))
+	cachedTemplates.Set("struct_fast.html", fastTmpl)
+	ft, ok := compileFastTemplate(fastTmpl)
+	if !ok {
+		t.Fatal("expected struct_fast.html to compile fast")
+	}
+	cachedFastTemplates.Set("struct_fast.html", ft)
+	defer cachedTemplates.Delete("struct_fast.html")
+	defer cachedFastTemplates.Delete("struct_fast.html")
+
+	srcFB := `<script>var x = {{.Shared}}; var k = {{.KormVersion}}; var t = {{.Title}};</script>`
+	fbTmpl := template.Must(template.New("struct_fb.html").Funcs(functions).Parse(srcFB))
+	cachedTemplates.Set("struct_fb.html", fbTmpl)
+	cachedFastTemplates.Delete("struct_fb.html")
+	defer cachedTemplates.Delete("struct_fb.html")
+
+	SaveRawHtml(`<p>{{.Title}}|{{.Shared}}|{{.KormVersion}}</p>`, "struct_raw")
+	defer rawTemplates.Delete("struct_raw")
+
+	items := []ftItem{{Name: "A"}}
 	r := New()
-	r.Get("/p", func(c *Context) {
-		c.Html("pool_test.html", nil)
+	r.Get("/base", func(c *Context) {
+		c.Html("struct_fast.html", &pageBase{Title: "Base", Items: items})
+	})
+	r.Get("/override", func(c *Context) {
+		c.Html("struct_fast.html", &pageOverride{Title: "Over", Shared: "from-page", Items: items})
+	})
+	r.Get("/map-nil", func(c *Context) {
+		c.Html("struct_fast.html", nil)
+	})
+	r.Get("/map-override", func(c *Context) {
+		c.Html("struct_fast.html", map[string]any{"Title": "Map", "Shared": "from-map", "Items": items})
+	})
+	r.Get("/fb", func(c *Context) {
+		c.Html("struct_fb.html", &pageBase{Title: "FB"})
+	})
+	r.Get("/raw-named", func(c *Context) {
+		_ = c.NamedRawHtml("struct_raw", map[string]any{"Title": "Named"})
+	})
+	r.Get("/raw", func(c *Context) {
+		_ = c.RawHtml(`<p>{{.Title}}|{{.Shared}}|{{.KormVersion}}</p>`, map[string]any{"Title": "Inline"})
 	})
 
-	for _, q := range []struct {
+	cases := []struct {
 		url  string
 		want string
 	}{
-		{"/p", "<p>from-hook</p>"},
-		{"/p?swap=1", "<p>swapped</p>"},
-		{"/p", "<p>from-hook</p>"},
-	} {
+		{"/base?doc=1", "<div>Base|from-global|korm-v1|set-only-for-doc|/base|Kamal[A:true]</div>"},
+		// Second request without doc=1 verifies pooled struct fields were zeroed.
+		{"/base", "<div>Base|from-global|korm-v1||/base|[A:false]</div>"},
+		// Polymorphic struct root overriding a global field on the same template.
+		{"/override?doc=1", "<div>Over|from-page|korm-v1|set-only-for-doc|/override|Kamal[A:true]</div>"},
+		// Back to pageBase verifies inline cache still resolves global correctly.
+		{"/base?doc=1", "<div>Base|from-global|korm-v1|set-only-for-doc|/base|Kamal[A:true]</div>"},
+		// c.Html with nil (pooled map) and explicit map override.
+		{"/map-nil?doc=1", "<div>|from-global|korm-v1|set-only-for-doc|/map-nil|Kamal</div>"},
+		{"/map-override?doc=1", "<div>Map|from-map|korm-v1|set-only-for-doc|/map-override|Kamal[A:true]</div>"},
+		// html/template fallback path.
+		{"/fb", `<script>var x = "from-global"; var k = "korm-v1"; var t = "FB";</script>`},
+		{"/raw-named", `<p>Named|from-global|korm-v1</p>`},
+		{"/raw", `<p>Inline|from-global|korm-v1</p>`},
+	}
+	for _, tc := range cases {
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodGet, q.url, nil)
-		r.ServeHTTP(rec, req)
-		if rec.Body.String() != q.want {
-			t.Fatalf("url=%s got %q, want %q", q.url, rec.Body.String(), q.want)
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.url, nil))
+		if rec.Body.String() != tc.want {
+			t.Fatalf("url=%s got %q, want %q", tc.url, rec.Body.String(), tc.want)
 		}
 	}
+
+	// Replacing a hook by uniqueName updates subsequent renders.
+	BeforeRenderHtml(hookKorm, func(c *Context, g *extraGlobals) {
+		g.KormVersion = "korm-v2"
+	})
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/base", nil))
+	if want := "<div>Base|from-global|korm-v2||/base|[A:false]</div>"; rec.Body.String() != want {
+		t.Fatalf("after replace got %q, want %q", rec.Body.String(), want)
+	}
+
+	// Concurrent stress test under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				u := "/base"
+				want := "<div>Base|from-global|korm-v2||/base|[A:false]</div>"
+				if (id+j)%2 == 0 {
+					u = "/base?doc=1"
+					want = "<div>Base|from-global|korm-v2|set-only-for-doc|/base|Kamal[A:true]</div>"
+				}
+				rec := httptest.NewRecorder()
+				r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, u, nil))
+				if rec.Body.String() != want {
+					t.Errorf("concurrent url=%s got %q, want %q", u, rec.Body.String(), want)
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// Non-struct T must panic.
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic when registering non-struct type")
+			}
+		}()
+		BeforeRenderHtml("bad", func(c *Context, g *int) {})
+	}()
 }
 
-func TestContextHtmlDataParityAndFallback(t *testing.T) {
+func TestContextHtmlParityAndFallback(t *testing.T) {
 	type page struct {
 		Title string
 		Items []ftItem
@@ -413,20 +539,20 @@ func TestContextHtmlDataParityAndFallback(t *testing.T) {
 
 	r := New()
 	r.Get("/fast", func(c *Context) {
-		c.HtmlData("hd_fast.html", data)
+		c.Html("hd_fast.html", data)
 	})
 	r.Get("/html", func(c *Context) {
 		c.Html("hd_fast.html", map[string]any{"Title": data.Title, "Items": data.Items})
 	})
 	r.Get("/fallback", func(c *Context) {
-		c.HtmlData("hd_fb.html", data)
+		c.Html("hd_fb.html", data)
 	})
 	r.Get("/gzipped", func(c *Context) {
 		c.SetHeader("Content-Encoding", "gzip")
-		c.HtmlData("hd_fast.html", data)
+		c.Html("hd_fast.html", data)
 	})
 	r.Get("/missing", func(c *Context) {
-		c.HtmlData("does_not_exist.html", data)
+		c.Html("does_not_exist.html", data)
 	})
 
 	recFast := httptest.NewRecorder()
@@ -435,7 +561,7 @@ func TestContextHtmlDataParityAndFallback(t *testing.T) {
 	r.ServeHTTP(recHTML, httptest.NewRequest(http.MethodGet, "/html", nil))
 
 	if recFast.Body.String() != recHTML.Body.String() {
-		t.Fatalf("HtmlData body mismatch:\n got=%q\nwant=%q", recFast.Body.String(), recHTML.Body.String())
+		t.Fatalf("Html body mismatch:\n got=%q\nwant=%q", recFast.Body.String(), recHTML.Body.String())
 	}
 	if recFast.Header().Get("Content-Type") != "text/html; charset=utf-8" {
 		t.Fatalf("unexpected Content-Type: %q", recFast.Header().Get("Content-Type"))

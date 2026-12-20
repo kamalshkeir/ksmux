@@ -11,10 +11,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
+	"unsafe"
 
 	"github.com/kamalshkeir/kmap"
 	"github.com/kamalshkeir/ksmux/jsonencdec"
@@ -30,9 +33,191 @@ var (
 	tempFunc            func() error
 )
 
-// BeforeRenderHtml executed before every html render, you can use reqCtx.Value(key).(type.User) for example and add data to templates globaly
-func BeforeRenderHtml(uniqueName string, fn func(c *Context, data *map[string]any)) {
-	beforeRenderHtml.Set(uniqueName, fn)
+type globalRenderHook struct {
+	name string
+	ft   *fastType
+	pool *sync.Pool
+	fill func(c *Context, g any) unsafe.Pointer
+	zero func(g any)
+}
+
+// BeforeRenderHtml registers a typed, pooled hook invoked before every HTML
+// render (Html, NamedRawHtml, RawHtml). ksmux pools *T internally,
+// zeros it on release, and exposes T's exported fields as top-level template
+// fields with inline-cached memory offset lookups in the fast bytecode engine.
+// Page data fields always take priority over global hook fields on collision.
+//
+// T must be a struct type; registering a non-struct type panics.
+// Registering an existing uniqueName replaces the previous hook.
+func BeforeRenderHtml[T any](uniqueName string, fn func(c *Context, g *T)) {
+	var zero T
+	t := reflect.TypeOf(zero)
+	if t == nil || t.Kind() != reflect.Struct {
+		panic(fmt.Sprintf("ksmux.BeforeRenderHtml(%q): T must be a struct, got %v", uniqueName, t))
+	}
+	ft := getFastTypeFromAny(zero)
+	hook := globalRenderHook{
+		name: uniqueName,
+		ft:   ft,
+		pool: &sync.Pool{New: func() any { return new(T) }},
+		fill: func(c *Context, g any) unsafe.Pointer {
+			p := g.(*T)
+			fn(c, p)
+			return unsafe.Pointer(p)
+		},
+		zero: func(g any) {
+			var z T
+			*g.(*T) = z
+		},
+	}
+
+	globalRenderHooksMu.Lock()
+	defer globalRenderHooksMu.Unlock()
+
+	var cur []globalRenderHook
+	if p := globalRenderHooks.Load(); p != nil {
+		cur = *p
+	}
+	next := make([]globalRenderHook, 0, len(cur)+1)
+	replaced := false
+	for _, h := range cur {
+		if h.name == uniqueName {
+			next = append(next, hook)
+			replaced = true
+		} else {
+			next = append(next, h)
+		}
+	}
+	if !replaced {
+		next = append(next, hook)
+	}
+	globalRenderHooks.Store(&next)
+}
+
+func deleteBeforeRenderHtml(uniqueName string) {
+	globalRenderHooksMu.Lock()
+	defer globalRenderHooksMu.Unlock()
+
+	p := globalRenderHooks.Load()
+	if p == nil || len(*p) == 0 {
+		return
+	}
+	cur := *p
+	next := make([]globalRenderHook, 0, len(cur))
+	for _, h := range cur {
+		if h.name != uniqueName {
+			next = append(next, h)
+		}
+	}
+	if len(next) == 0 {
+		globalRenderHooks.Store(nil)
+		return
+	}
+	globalRenderHooks.Store(&next)
+}
+
+func acquireRenderGlobals(c *Context, hooks []globalRenderHook, dst *[]fastVal, pooled *[]any) {
+	if cap(*dst) < len(hooks) {
+		*dst = make([]fastVal, 0, len(hooks))
+	} else {
+		*dst = (*dst)[:0]
+	}
+	if cap(*pooled) < len(hooks) {
+		*pooled = make([]any, 0, len(hooks))
+	} else {
+		*pooled = (*pooled)[:0]
+	}
+	for i := range hooks {
+		h := &hooks[i]
+		g := h.pool.Get()
+		ptr := h.fill(c, g)
+		if h.ft.direct {
+			*dst = append(*dst, fastVal{ft: h.ft, raw: g})
+		} else {
+			*dst = append(*dst, fastVal{ft: h.ft, ptr: ptr})
+		}
+		*pooled = append(*pooled, g)
+	}
+}
+
+func releaseRenderGlobals(hooks []globalRenderHook, pooled []any) {
+	for i := len(pooled) - 1; i >= 0; i-- {
+		g := pooled[i]
+		pooled[i] = nil
+		h := &hooks[i]
+		h.zero(g)
+		h.pool.Put(g)
+	}
+}
+
+func mergeRenderData(root any, globals []fastVal) map[string]any {
+	out := make(map[string]any)
+	for _, g := range globals {
+		copyFieldsToMap(out, g.toAny())
+	}
+	copyFieldsToMap(out, root)
+	return out
+}
+
+func copyFieldsToMap(dst map[string]any, src any) {
+	if src == nil {
+		return
+	}
+	rv := reflect.ValueOf(src)
+	for rv.Kind() == reflect.Ptr || rv.Kind() == reflect.Interface {
+		if rv.IsNil() {
+			return
+		}
+		rv = rv.Elem()
+	}
+	switch rv.Kind() {
+	case reflect.Map:
+		if rv.Type().Key().Kind() != reflect.String {
+			return
+		}
+		iter := rv.MapRange()
+		for iter.Next() {
+			dst[iter.Key().String()] = iter.Value().Interface()
+		}
+	case reflect.Struct:
+		copyStructFieldsToMap(dst, rv, make(map[string]bool))
+	}
+}
+
+func copyStructFieldsToMap(dst map[string]any, rv reflect.Value, seen map[string]bool) {
+	queue := []reflect.Value{rv}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		rt := cur.Type()
+		for i := 0; i < rt.NumField(); i++ {
+			f := rt.Field(i)
+			fv := cur.Field(i)
+			if f.Anonymous {
+				inner := fv
+				for inner.Kind() == reflect.Ptr {
+					if inner.IsNil() {
+						inner = reflect.Value{}
+						break
+					}
+					inner = inner.Elem()
+				}
+				if inner.IsValid() && inner.Kind() == reflect.Struct {
+					if f.IsExported() && !seen[f.Name] {
+						seen[f.Name] = true
+						dst[f.Name] = fv.Interface()
+					}
+					queue = append(queue, inner)
+					continue
+				}
+			}
+			if !f.IsExported() || seen[f.Name] {
+				continue
+			}
+			seen[f.Name] = true
+			dst[f.Name] = fv.Interface()
+		}
+	}
 }
 
 func (router *Router) LocalStatics(dirPath, webPath string, handlerMiddlewares ...func(handler Handler) Handler) error {

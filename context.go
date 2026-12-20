@@ -32,12 +32,6 @@ var htmlBufPool = sync.Pool{
 	},
 }
 
-var dataMapPool = sync.Pool{
-	New: func() any {
-		return make(map[string]any, 16)
-	},
-}
-
 var (
 	htmlContentTypeHeader = []string{"text/html; charset=utf-8"}
 	jsonContentTypeHeader = []string{"application/json"}
@@ -300,15 +294,25 @@ func (c *Context) writeHTMLResponse(buf []byte) {
 	lg.CheckError(err)
 }
 
-// HtmlData renders template_name directly from a typed value (e.g. a struct
-// pointer) without allocating a map[string]any or running BeforeRenderHtml
-// hooks (which require *map[string]any). It shares the exact same fast
-// bytecode engine, headers, Content-Length handling, status code, and
-// html/template fallback behavior as Html.
-func (c *Context) HtmlData(template_name string, data any) {
+// Html renders template_name directly from data (prefer a typed struct pointer
+// or nil for zero-map, inline-cached lookups). Any registered BeforeRenderHtml
+// hooks are pooled, populated, and exposed as top-level fields in the fast
+// bytecode engine. It does not mutate data or inject "Request"; include
+// Request *http.Request in a BeforeRenderHtml hook struct if templates need it.
+func (c *Context) Html(template_name string, data any) {
+	hooksPtr := globalRenderHooks.Load()
+
 	if ft, ok := cachedFastTemplates.Get(template_name); ok {
-		vm := ft.render(data)
+		if hooksPtr == nil || len(*hooksPtr) == 0 {
+			vm := ft.render(data)
+			c.writeHTMLResponse(vm.buf)
+			releaseFastVM(vm)
+			return
+		}
+		hooks := *hooksPtr
+		vm := ft.renderWithGlobals(data, c, hooks)
 		c.writeHTMLResponse(vm.buf)
+		releaseRenderGlobals(hooks, vm.pooledGlobals)
 		releaseFastVM(vm)
 		return
 	}
@@ -324,72 +328,21 @@ func (c *Context) HtmlData(template_name string, data any) {
 	buff := htmlBufPool.Get().(*bytes.Buffer)
 	buff.Reset()
 
-	err := tmpl.Execute(buff, data)
-	if lg.CheckError(err) {
-		if buff.Cap() <= maxHTMLBufCap {
-			buff.Reset()
-			htmlBufPool.Put(buff)
-		}
-		c.status = http.StatusInternalServerError
-		lg.Error("could not render", "err", err, "temp", template_name)
-		http.Error(c.ResponseWriter, fmt.Sprintf("could not render %s : %v", template_name, err), c.status)
-		return
+	execData := data
+	var (
+		hooks   []globalRenderHook
+		globals []fastVal
+		pooled  []any
+	)
+	if hooksPtr != nil && len(*hooksPtr) > 0 {
+		hooks = *hooksPtr
+		acquireRenderGlobals(c, hooks, &globals, &pooled)
+		execData = mergeRenderData(data, globals)
 	}
 
-	c.writeHTMLResponse(buff.Bytes())
-	if buff.Cap() <= maxHTMLBufCap {
-		buff.Reset()
-		htmlBufPool.Put(buff)
-	}
-}
-
-// Html return template_name with data to the client
-func (c *Context) Html(template_name string, data map[string]any) {
-	var pooledMap map[string]any
-	if data == nil {
-		pooledMap = dataMapPool.Get().(map[string]any)
-		data = pooledMap
-	}
-	data["Request"] = c.Request
-	beforeRenderHtml.Range(func(key string, value func(c *Context, data *map[string]any)) bool {
-		value(c, &data)
-		return true
-	})
-
-	// Fast compiled bytecode path (zero reflect in render loop).
-	if ft, ok := cachedFastTemplates.Get(template_name); ok {
-		vm := ft.render(data)
-		if pooledMap != nil {
-			clear(pooledMap)
-			dataMapPool.Put(pooledMap)
-		}
-
-		c.writeHTMLResponse(vm.buf)
-		releaseFastVM(vm)
-		return
-	}
-
-	// Fallback: standard html/template path.
-	tmpl, ok := cachedTemplates.Get(template_name)
-	if !ok {
-		if pooledMap != nil {
-			clear(pooledMap)
-			dataMapPool.Put(pooledMap)
-		}
-		c.status = http.StatusInternalServerError
-		lg.Error("template not found in cache", "template", template_name)
-		http.Error(c.ResponseWriter, fmt.Sprintf("template %s not found", template_name), c.status)
-		return
-	}
-
-	buff := htmlBufPool.Get().(*bytes.Buffer)
-	buff.Reset()
-
-	// Execute the template directly
-	err := tmpl.Execute(buff, data)
-	if pooledMap != nil {
-		clear(pooledMap)
-		dataMapPool.Put(pooledMap)
+	err := tmpl.Execute(buff, execData)
+	if len(pooled) > 0 {
+		releaseRenderGlobals(hooks, pooled)
 	}
 	if lg.CheckError(err) {
 		if buff.Cap() <= maxHTMLBufCap {
@@ -439,16 +392,28 @@ func (c *Context) NamedRawHtml(rawTemplateName string, data map[string]any) erro
 		data = make(map[string]any)
 	}
 	data["Request"] = c.Request
-	beforeRenderHtml.Range(func(key string, value func(c *Context, data *map[string]any)) bool {
-		value(c, &data)
-		return true
-	})
 	t, ok := rawTemplates.Get(rawTemplateName)
 	if !ok {
 		return fmt.Errorf("template not registered. Use ksmux.SaveRawHtml before using c.RawHtml")
 	}
 
-	if err := t.Execute(&buff, data); lg.CheckError(err) {
+	var execData any = data
+	var (
+		hooks   []globalRenderHook
+		globals []fastVal
+		pooled  []any
+	)
+	if hooksPtr := globalRenderHooks.Load(); hooksPtr != nil && len(*hooksPtr) > 0 {
+		hooks = *hooksPtr
+		acquireRenderGlobals(c, hooks, &globals, &pooled)
+		execData = mergeRenderData(data, globals)
+	}
+
+	err := t.Execute(&buff, execData)
+	if len(pooled) > 0 {
+		releaseRenderGlobals(hooks, pooled)
+	}
+	if lg.CheckError(err) {
 		return err
 	}
 	c.SetHeader("Content-Type", "text/html; charset=utf-8")
@@ -456,30 +421,42 @@ func (c *Context) NamedRawHtml(rawTemplateName string, data map[string]any) erro
 		c.status = 200
 	}
 	c.SetStatus(c.status)
-	_, err := buff.WriteTo(c.ResponseWriter)
+	_, err = buff.WriteTo(c.ResponseWriter)
 	if lg.CheckError(err) {
 		return err
 	}
 	return nil
 }
 
-// NamedRawHtml render rawTemplateName with data using go engine, make sure to save the html using ksmux.SaveRawHtml outside the handler
+// RawHtml renders rawTemplate with data using the Go html/template engine.
 func (c *Context) RawHtml(rawTemplate string, data map[string]any) error {
 	var buff bytes.Buffer
 	if data == nil {
 		data = make(map[string]any)
 	}
 	data["Request"] = c.Request
-	beforeRenderHtml.Range(func(key string, value func(c *Context, data *map[string]any)) bool {
-		value(c, &data)
-		return true
-	})
 	t, err := template.New("rawww").Funcs(functions).Parse(rawTemplate)
 	if err != nil {
 		return err
 	}
 
-	if err := t.Execute(&buff, data); lg.CheckError(err) {
+	var execData any = data
+	var (
+		hooks   []globalRenderHook
+		globals []fastVal
+		pooled  []any
+	)
+	if hooksPtr := globalRenderHooks.Load(); hooksPtr != nil && len(*hooksPtr) > 0 {
+		hooks = *hooksPtr
+		acquireRenderGlobals(c, hooks, &globals, &pooled)
+		execData = mergeRenderData(data, globals)
+	}
+
+	err = t.Execute(&buff, execData)
+	if len(pooled) > 0 {
+		releaseRenderGlobals(hooks, pooled)
+	}
+	if lg.CheckError(err) {
 		return err
 	}
 	c.SetHeader("Content-Type", "text/html; charset=utf-8")

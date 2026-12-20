@@ -46,9 +46,11 @@ type fastType struct {
 }
 
 type fieldCacheEntry struct {
-	owner  *fastType
-	offset uintptr
-	ft     *fastType
+	owner      *fastType
+	offset     uintptr
+	ft         *fastType
+	globalSlot int       // 0 = normal field on dot/root, i+1 = vm.globals[i]
+	missOwner  *fastType // root fastType that missed when globalSlot > 0
 }
 
 // fastVal holds either direct memory access (ft + ptr, zero alloc), an inline
@@ -301,7 +303,7 @@ func (fv fastVal) lookupField(name string, ic *atomic.Pointer[fieldCacheEntry]) 
 	// Fast path 2: direct struct memory access with optional inline cache.
 	if fv.ft.kind == reflect.Struct && fv.ptr != nil && !fv.ft.direct {
 		if ic != nil {
-			if c := ic.Load(); c != nil && c.owner == fv.ft {
+			if c := ic.Load(); c != nil && c.globalSlot == 0 && c.owner == fv.ft {
 				return derefFieldPtr(unsafe.Add(fv.ptr, c.offset), c.ft), true
 			}
 		}
@@ -319,6 +321,74 @@ func (fv fastVal) lookupField(name string, ic *atomic.Pointer[fieldCacheEntry]) 
 
 	// Cold path: other maps, direct-iface structs, embedded pointer structs, or methods.
 	return fv.lookupFieldReflect(name)
+}
+
+// lookupRootField resolves a top-level field on root first, falling back to
+// global hook structs with an inline cache keyed by (missOwner, owner).
+func lookupRootField(root fastVal, globals []fastVal, name string, ic *atomic.Pointer[fieldCacheEntry]) (fastVal, bool) {
+	var cached *fieldCacheEntry
+	if ic != nil {
+		cached = ic.Load()
+	}
+
+	// Single-load inline cache fast path for struct roots and nil roots.
+	if cached != nil {
+		if cached.globalSlot == 0 {
+			if root.ft != nil && root.ft.kind == reflect.Struct && root.ptr != nil && !root.ft.direct && cached.owner == root.ft {
+				return derefFieldPtr(unsafe.Add(root.ptr, cached.offset), cached.ft), true
+			}
+		} else if root.ft == nil || (root.ft.kind == reflect.Struct && !root.ft.direct) {
+			if cached.missOwner == root.ft {
+				gi := cached.globalSlot - 1
+				if gi < len(globals) && globals[gi].ft == cached.owner && globals[gi].ptr != nil {
+					return derefFieldPtr(unsafe.Add(globals[gi].ptr, cached.offset), cached.ft), true
+				}
+			}
+		}
+	}
+
+	// 1. Check root (page data) first so page fields always override globals.
+	if root.ft != nil {
+		if root.ft.kind == reflect.Struct && root.ptr != nil && !root.ft.direct {
+			if f, ok := root.ft.fields[name]; ok && !f.embeddedPtr {
+				if ic != nil {
+					ic.Store(&fieldCacheEntry{
+						owner:  root.ft,
+						offset: f.offset,
+						ft:     f.ft,
+					})
+				}
+				return derefFieldPtr(unsafe.Add(root.ptr, f.offset), f.ft), true
+			}
+		} else if val, ok := root.lookupField(name, nil); ok {
+			return val, true
+		}
+	}
+
+	// 2. Miss on root: scan registered global hook structs.
+	for i := range globals {
+		g := globals[i]
+		if g.ft == nil {
+			continue
+		}
+		if g.ft.kind == reflect.Struct && g.ptr != nil && !g.ft.direct {
+			if f, ok := g.ft.fields[name]; ok && !f.embeddedPtr {
+				if ic != nil && (root.ft == nil || (root.ft.kind == reflect.Struct && !root.ft.direct)) {
+					ic.Store(&fieldCacheEntry{
+						owner:      g.ft,
+						offset:     f.offset,
+						ft:         f.ft,
+						globalSlot: i + 1,
+						missOwner:  root.ft,
+					})
+				}
+				return derefFieldPtr(unsafe.Add(g.ptr, f.offset), f.ft), true
+			}
+		} else if val, ok := g.lookupField(name, nil); ok {
+			return val, true
+		}
+	}
+	return fastVal{}, false
 }
 
 func derefFieldPtr(fp unsafe.Pointer, ft *fastType) fastVal {

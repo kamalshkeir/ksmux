@@ -3,6 +3,8 @@ package ksmux
 import (
 	"html/template"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kamalshkeir/kmap"
@@ -11,8 +13,9 @@ import (
 var (
 	firstRouter *Router
 	// context templates
-	beforeRenderHtml = kmap.New[string, func(c *Context, data *map[string]any)]()
-	rawTemplates     = kmap.New[string, *template.Template]()
+	globalRenderHooksMu sync.Mutex
+	globalRenderHooks   atomic.Pointer[[]globalRenderHook]
+	rawTemplates        = kmap.New[string, *template.Template]()
 	// docs
 	DocsOutJson           = "."
 	DocsEntryFile         = "ksmuxdocs/ksmuxdocs.go"

@@ -156,10 +156,12 @@ type fastLoop struct {
 }
 
 type fastVMState struct {
-	buf   []byte
-	dots  []fastVal
-	vars  []fastVal
-	loops []fastLoop
+	buf           []byte
+	dots          []fastVal
+	vars          []fastVal
+	loops         []fastLoop
+	globals       []fastVal
+	pooledGlobals []any
 }
 
 var (
@@ -175,10 +177,12 @@ var (
 var fastVMPool = sync.Pool{
 	New: func() any {
 		return &fastVMState{
-			buf:   make([]byte, 0, 2048),
-			dots:  make([]fastVal, 0, 8),
-			vars:  make([]fastVal, 0, 8),
-			loops: make([]fastLoop, 0, 4),
+			buf:           make([]byte, 0, 2048),
+			dots:          make([]fastVal, 0, 8),
+			vars:          make([]fastVal, 0, 8),
+			loops:         make([]fastLoop, 0, 4),
+			globals:       make([]fastVal, 0, 4),
+			pooledGlobals: make([]any, 0, 4),
 		}
 	},
 }
@@ -193,6 +197,8 @@ func acquireFastVM(numVars int) *fastVMState {
 		vm.vars = vm.vars[:numVars]
 	}
 	vm.loops = vm.loops[:0]
+	vm.globals = vm.globals[:0]
+	vm.pooledGlobals = vm.pooledGlobals[:0]
 	return vm
 }
 
@@ -203,9 +209,13 @@ func releaseFastVM(vm *fastVMState) {
 	clear(vm.dots)
 	clear(vm.vars)
 	clear(vm.loops)
+	clear(vm.globals)
+	clear(vm.pooledGlobals)
 	vm.dots = vm.dots[:0]
 	vm.vars = vm.vars[:0]
 	vm.loops = vm.loops[:0]
+	vm.globals = vm.globals[:0]
+	vm.pooledGlobals = vm.pooledGlobals[:0]
 	if cap(vm.buf) <= maxFastVMBufCap {
 		vm.buf = vm.buf[:0]
 		fastVMPool.Put(vm)
@@ -1392,6 +1402,19 @@ func advanceHTMLCtx(ctx htmlCtx, s string, tagBuf, attrBuf *string, attrStart *b
 // The caller must call releaseFastVM(vm) after writing vm.buf.
 func (ft *fastTemplate) render(rootData any) *fastVMState {
 	vm := acquireFastVM(ft.numVars)
+	return ft.exec(vm, rootData)
+}
+
+// renderWithGlobals executes the compiled bytecode with registered global
+// BeforeRenderHtml hooks populated into vm's pooled slices.
+// The caller must call releaseRenderGlobals(hooks, vm.pooledGlobals) and releaseFastVM(vm).
+func (ft *fastTemplate) renderWithGlobals(rootData any, c *Context, hooks []globalRenderHook) *fastVMState {
+	vm := acquireFastVM(ft.numVars)
+	acquireRenderGlobals(c, hooks, &vm.globals, &vm.pooledGlobals)
+	return ft.exec(vm, rootData)
+}
+
+func (ft *fastTemplate) exec(vm *fastVMState, rootData any) *fastVMState {
 	root := unpackFastVal(rootData)
 	vm.dots = append(vm.dots, root)
 
@@ -1406,31 +1429,43 @@ func (ft *fastTemplate) render(rootData any) *fastVMState {
 
 		case opEmit:
 			dot := vm.dots[len(vm.dots)-1]
-			if inst.mode == emitHTML && inst.expr.kind == exprField && inst.expr.base == nil && len(inst.expr.steps) == 1 &&
-				dot.ft != nil && dot.ft.kind == reflect.Struct && dot.ptr != nil && !dot.ft.direct {
+			if inst.mode == emitHTML && inst.expr.kind == exprField && inst.expr.base == nil && len(inst.expr.steps) == 1 {
 				step := &inst.expr.steps[0]
-				if ce := step.ic.Load(); ce != nil && ce.owner == dot.ft {
-					fp := unsafe.Add(dot.ptr, ce.offset)
-					if !ce.ft.direct && !ce.ft.isStringer {
-						switch ce.ft.kind {
-						case reflect.String:
-							if ce.ft.isTemplateHTML {
-								buf = append(buf, (*(*string)(fp))...)
-							} else {
-								buf = appendEscapedHTML(buf, *(*string)(fp))
+				if ce := step.ic.Load(); ce != nil {
+					var basePtr unsafe.Pointer
+					if ce.globalSlot == 0 {
+						if dot.ft != nil && dot.ft.kind == reflect.Struct && dot.ptr != nil && !dot.ft.direct && ce.owner == dot.ft {
+							basePtr = dot.ptr
+						}
+					} else if len(vm.dots) == 1 && (dot.ft == nil || (dot.ft.kind == reflect.Struct && !dot.ft.direct)) && ce.missOwner == dot.ft {
+						gi := ce.globalSlot - 1
+						if gi < len(vm.globals) && vm.globals[gi].ft == ce.owner && vm.globals[gi].ptr != nil {
+							basePtr = vm.globals[gi].ptr
+						}
+					}
+					if basePtr != nil {
+						fp := unsafe.Add(basePtr, ce.offset)
+						if !ce.ft.direct && !ce.ft.isStringer {
+							switch ce.ft.kind {
+							case reflect.String:
+								if ce.ft.isTemplateHTML {
+									buf = append(buf, (*(*string)(fp))...)
+								} else {
+									buf = appendEscapedHTML(buf, *(*string)(fp))
+								}
+								continue
+							case reflect.Int:
+								buf = strconv.AppendInt(buf, int64(*(*int)(fp)), 10)
+								continue
+							case reflect.Int64:
+								buf = strconv.AppendInt(buf, *(*int64)(fp), 10)
+								continue
 							}
-							continue
-						case reflect.Int:
-							buf = strconv.AppendInt(buf, int64(*(*int)(fp)), 10)
-							continue
-						case reflect.Int64:
-							buf = strconv.AppendInt(buf, *(*int64)(fp), 10)
-							continue
 						}
 					}
 				}
 			}
-			val := evalExpr(inst.expr, root, dot, vm.vars)
+			val := evalExpr(inst.expr, root, dot, vm)
 			switch inst.mode {
 			case emitHTML:
 				buf = appendFastVal(buf, val, true)
@@ -1448,27 +1483,27 @@ func (ft *fastTemplate) render(rootData any) *fastVMState {
 
 		case opSetVar:
 			dot := vm.dots[len(vm.dots)-1]
-			vm.vars[inst.slot] = evalExpr(inst.expr, root, dot, vm.vars)
+			vm.vars[inst.slot] = evalExpr(inst.expr, root, dot, vm)
 
 		case opJump:
 			pc = inst.target - 1
 
 		case opJumpIfFalse:
 			dot := vm.dots[len(vm.dots)-1]
-			if !evalExpr(inst.expr, root, dot, vm.vars).isTruthy() {
+			if !evalExpr(inst.expr, root, dot, vm).isTruthy() {
 				pc = inst.target - 1
 			}
 
 		case opPushDot:
 			dot := vm.dots[len(vm.dots)-1]
-			vm.dots = append(vm.dots, evalExpr(inst.expr, root, dot, vm.vars))
+			vm.dots = append(vm.dots, evalExpr(inst.expr, root, dot, vm))
 
 		case opPopDot:
 			vm.dots = vm.dots[:len(vm.dots)-1]
 
 		case opRangeBegin:
 			dot := vm.dots[len(vm.dots)-1]
-			val := evalExpr(inst.expr, root, dot, vm.vars)
+			val := evalExpr(inst.expr, root, dot, vm)
 			loop, key, elem, ok := startFastLoop(val, inst.keySlot, inst.valSlot)
 			if !ok {
 				pc = inst.target - 1
@@ -1586,7 +1621,7 @@ func sliceElemAt(data unsafe.Pointer, idx int, elemFT *fastType) fastVal {
 	return fastVal{ft: elemFT, ptr: ep}
 }
 
-func evalExpr(e *fastExpr, root, dot fastVal, vars []fastVal) fastVal {
+func evalExpr(e *fastExpr, root, dot fastVal, vm *fastVMState) fastVal {
 	switch e.kind {
 	case exprNil:
 		return fastVal{}
@@ -1595,32 +1630,41 @@ func evalExpr(e *fastExpr, root, dot fastVal, vars []fastVal) fastVal {
 	case exprRoot:
 		return root
 	case exprVar:
-		return vars[e.slot]
+		return vm.vars[e.slot]
 	case exprLit:
 		return e.lit
 	case exprField:
+		isRootLookup := false
 		cur := dot
-		if e.base != nil {
-			cur = evalExpr(e.base, root, dot, vars)
+		if e.base == nil {
+			isRootLookup = len(vm.dots) == 1
+		} else {
+			isRootLookup = e.base.kind == exprRoot
+			cur = evalExpr(e.base, root, dot, vm)
 		}
 		for i := range e.steps {
+			step := &e.steps[i]
 			var ok bool
-			cur, ok = cur.lookupField(e.steps[i].name, &e.steps[i].ic)
+			if i == 0 && isRootLookup && len(vm.globals) > 0 {
+				cur, ok = lookupRootField(cur, vm.globals, step.name, &step.ic)
+			} else {
+				cur, ok = cur.lookupField(step.name, &step.ic)
+			}
 			if !ok {
 				return fastVal{}
 			}
 		}
 		return cur
 	case exprLen:
-		n, _ := evalExpr(e.args[0], root, dot, vars).fastLen()
+		n, _ := evalExpr(e.args[0], root, dot, vm).fastLen()
 		return fastIntVal(int64(n))
 	case exprNot:
-		b := !evalExpr(e.args[0], root, dot, vars).isTruthy()
+		b := !evalExpr(e.args[0], root, dot, vm).isTruthy()
 		return unpackFastVal(b)
 	case exprAnd:
 		var last fastVal
 		for _, a := range e.args {
-			last = evalExpr(a, root, dot, vars)
+			last = evalExpr(a, root, dot, vm)
 			if !last.isTruthy() {
 				return last
 			}
@@ -1629,42 +1673,42 @@ func evalExpr(e *fastExpr, root, dot fastVal, vars []fastVal) fastVal {
 	case exprOr:
 		var last fastVal
 		for _, a := range e.args {
-			last = evalExpr(a, root, dot, vars)
+			last = evalExpr(a, root, dot, vm)
 			if last.isTruthy() {
 				return last
 			}
 		}
 		return last
 	case exprEq:
-		first := evalExpr(e.args[0], root, dot, vars)
+		first := evalExpr(e.args[0], root, dot, vm)
 		for _, a := range e.args[1:] {
-			if evalEqual(first, evalExpr(a, root, dot, vars)) {
+			if evalEqual(first, evalExpr(a, root, dot, vm)) {
 				return unpackFastVal(true)
 			}
 		}
 		return unpackFastVal(false)
 	case exprNe:
-		return unpackFastVal(!evalEqual(evalExpr(e.args[0], root, dot, vars), evalExpr(e.args[1], root, dot, vars)))
+		return unpackFastVal(!evalEqual(evalExpr(e.args[0], root, dot, vm), evalExpr(e.args[1], root, dot, vm)))
 	case exprLt:
-		c, ok := evalCompare(evalExpr(e.args[0], root, dot, vars), evalExpr(e.args[1], root, dot, vars))
+		c, ok := evalCompare(evalExpr(e.args[0], root, dot, vm), evalExpr(e.args[1], root, dot, vm))
 		return unpackFastVal(ok && c < 0)
 	case exprGt:
-		c, ok := evalCompare(evalExpr(e.args[0], root, dot, vars), evalExpr(e.args[1], root, dot, vars))
+		c, ok := evalCompare(evalExpr(e.args[0], root, dot, vm), evalExpr(e.args[1], root, dot, vm))
 		return unpackFastVal(ok && c > 0)
 	case exprLe:
-		c, ok := evalCompare(evalExpr(e.args[0], root, dot, vars), evalExpr(e.args[1], root, dot, vars))
+		c, ok := evalCompare(evalExpr(e.args[0], root, dot, vm), evalExpr(e.args[1], root, dot, vm))
 		return unpackFastVal(ok && c <= 0)
 	case exprGe:
-		c, ok := evalCompare(evalExpr(e.args[0], root, dot, vars), evalExpr(e.args[1], root, dot, vars))
+		c, ok := evalCompare(evalExpr(e.args[0], root, dot, vm), evalExpr(e.args[1], root, dot, vm))
 		return unpackFastVal(ok && c >= 0)
 	case exprIndex:
-		cur := evalExpr(e.args[0], root, dot, vars)
+		cur := evalExpr(e.args[0], root, dot, vm)
 		for _, keyExpr := range e.args[1:] {
-			cur = evalIndex(cur, evalExpr(keyExpr, root, dot, vars))
+			cur = evalIndex(cur, evalExpr(keyExpr, root, dot, vm))
 		}
 		return cur
 	case exprSafe:
-		v := evalExpr(e.args[0], root, dot, vars)
+		v := evalExpr(e.args[0], root, dot, vm)
 		if v.ft != nil && v.ft.kind == reflect.String && v.ptr != nil && !v.ft.direct {
 			return unpackFastVal(template.HTML(*(*string)(v.ptr)))
 		}
@@ -1673,64 +1717,64 @@ func evalExpr(e *fastExpr, root, dot fastVal, vars []fastVal) fastVal {
 		}
 		return v
 	case exprJSON:
-		v := evalExpr(e.args[0], root, dot, vars).toAny()
+		v := evalExpr(e.args[0], root, dot, vm).toAny()
 		d, err := jsonencdec.DefaultMarshalIndent(v, "", "\t")
 		if err != nil {
 			return unpackFastVal("cannot marshal data")
 		}
 		return unpackFastVal(string(d))
 	case exprContains:
-		s := strings.ToLower(valAsString(evalExpr(e.args[0], root, dot, vars)))
+		s := strings.ToLower(valAsString(evalExpr(e.args[0], root, dot, vm)))
 		for _, a := range e.args[1:] {
-			if strings.Contains(s, valAsString(evalExpr(a, root, dot, vars))) {
+			if strings.Contains(s, valAsString(evalExpr(a, root, dot, vm))) {
 				return unpackFastVal(true)
 			}
 		}
 		return unpackFastVal(false)
 	case exprStartWith:
-		s := strings.ToLower(valAsString(evalExpr(e.args[0], root, dot, vars)))
+		s := strings.ToLower(valAsString(evalExpr(e.args[0], root, dot, vm)))
 		for _, a := range e.args[1:] {
-			if strings.HasPrefix(s, valAsString(evalExpr(a, root, dot, vars))) {
+			if strings.HasPrefix(s, valAsString(evalExpr(a, root, dot, vm))) {
 				return unpackFastVal(true)
 			}
 		}
 		return unpackFastVal(false)
 	case exprFinishWith:
-		s := strings.ToLower(valAsString(evalExpr(e.args[0], root, dot, vars)))
+		s := strings.ToLower(valAsString(evalExpr(e.args[0], root, dot, vm)))
 		for _, a := range e.args[1:] {
-			if strings.HasSuffix(s, valAsString(evalExpr(a, root, dot, vars))) {
+			if strings.HasSuffix(s, valAsString(evalExpr(a, root, dot, vm))) {
 				return unpackFastVal(true)
 			}
 		}
 		return unpackFastVal(false)
 	case exprAdd:
-		a, okA := valAsInt64(evalExpr(e.args[0], root, dot, vars))
-		b, okB := valAsInt64(evalExpr(e.args[1], root, dot, vars))
+		a, okA := valAsInt64(evalExpr(e.args[0], root, dot, vm))
+		b, okB := valAsInt64(evalExpr(e.args[1], root, dot, vm))
 		if okA && okB {
 			return fastIntVal(a + b)
 		}
 		return fastVal{}
 	case exprPrintf:
-		fmtStr := valAsString(evalExpr(e.args[0], root, dot, vars))
+		fmtStr := valAsString(evalExpr(e.args[0], root, dot, vm))
 		fargs := make([]any, len(e.args)-1)
 		for i := 1; i < len(e.args); i++ {
-			fargs[i-1] = evalExpr(e.args[i], root, dot, vars).toAny()
+			fargs[i-1] = evalExpr(e.args[i], root, dot, vm).toAny()
 		}
 		return unpackFastVal(fmt.Sprintf(fmtStr, fargs...))
 	case exprPrint:
 		fargs := make([]any, len(e.args))
 		for i := range e.args {
-			fargs[i] = evalExpr(e.args[i], root, dot, vars).toAny()
+			fargs[i] = evalExpr(e.args[i], root, dot, vm).toAny()
 		}
 		return unpackFastVal(fmt.Sprint(fargs...))
 	case exprDate:
 		fn := functions["date"].(func(any) string)
-		return unpackFastVal(fn(evalExpr(e.args[0], root, dot, vars).toAny()))
+		return unpackFastVal(fn(evalExpr(e.args[0], root, dot, vm).toAny()))
 	case exprJSTime:
 		fn := functions["jsTime"].(func(any) string)
-		return unpackFastVal(fn(evalExpr(e.args[0], root, dot, vars).toAny()))
+		return unpackFastVal(fn(evalExpr(e.args[0], root, dot, vm).toAny()))
 	case exprSlug:
-		s := valAsString(evalExpr(e.args[0], root, dot, vars))
+		s := valAsString(evalExpr(e.args[0], root, dot, vm))
 		if len(s) == 0 {
 			return unpackFastVal("")
 		}
@@ -1740,8 +1784,8 @@ func evalExpr(e *fastExpr, root, dot fastVal, vars []fastVal) fastVal {
 		}
 		return unpackFastVal(res)
 	case exprTruncate:
-		v := evalExpr(e.args[0], root, dot, vars).toAny()
-		sz, ok := valAsInt64(evalExpr(e.args[1], root, dot, vars))
+		v := evalExpr(e.args[0], root, dot, vm).toAny()
+		sz, ok := valAsInt64(evalExpr(e.args[1], root, dot, vm))
 		if !ok {
 			return unpackFastVal(v)
 		}
@@ -1753,7 +1797,7 @@ func evalExpr(e *fastExpr, root, dot fastVal, vars []fastVal) fastVal {
 		uuid, _ := GenerateUUID()
 		return unpackFastVal(template.HTML(uuid))
 	case exprCSRFToken:
-		req, _ := evalExpr(e.args[0], root, dot, vars).toAny().(*http.Request)
+		req, _ := evalExpr(e.args[0], root, dot, vm).toAny().(*http.Request)
 		if req != nil {
 			if csrf, _ := req.Cookie("csrf_token"); csrf != nil {
 				return unpackFastVal(template.HTML(fmt.Sprintf("   <input type=\"hidden\" id=\"csrf_token\" value=\"%s\">   ", csrf.Value)))
@@ -1761,9 +1805,9 @@ func evalExpr(e *fastExpr, root, dot fastVal, vars []fastVal) fastVal {
 		}
 		return unpackFastVal(template.HTML(""))
 	case exprCustomFunc:
-		return invokeReflectFunc(e.customFn, e.args, root, dot, vars)
+		return invokeReflectFunc(e.customFn, e.args, root, dot, vm)
 	case exprCall:
-		fnVal := evalExpr(e.args[0], root, dot, vars).toAny()
+		fnVal := evalExpr(e.args[0], root, dot, vm).toAny()
 		if fnVal == nil {
 			return fastVal{}
 		}
@@ -1771,19 +1815,19 @@ func evalExpr(e *fastExpr, root, dot fastVal, vars []fastVal) fastVal {
 		if rv.Kind() != reflect.Func {
 			return fastVal{}
 		}
-		return invokeReflectFunc(rv, e.args[1:], root, dot, vars)
+		return invokeReflectFunc(rv, e.args[1:], root, dot, vm)
 	case exprMethodCall:
-		rcv := evalExpr(e.base, root, dot, vars).toAny()
+		rcv := evalExpr(e.base, root, dot, vm).toAny()
 		if rcv == nil {
 			return fastVal{}
 		}
 		// Zero-reflection fast path for time.Time.Format(layout).
 		if e.methodName == "Format" && len(e.args) == 1 {
 			if tm, ok := rcv.(time.Time); ok {
-				return unpackFastVal(tm.Format(valAsString(evalExpr(e.args[0], root, dot, vars))))
+				return unpackFastVal(tm.Format(valAsString(evalExpr(e.args[0], root, dot, vm))))
 			}
 			if tm, ok := rcv.(*time.Time); ok && tm != nil {
-				return unpackFastVal(tm.Format(valAsString(evalExpr(e.args[0], root, dot, vars))))
+				return unpackFastVal(tm.Format(valAsString(evalExpr(e.args[0], root, dot, vm))))
 			}
 		}
 		rv := reflect.ValueOf(rcv)
@@ -1791,13 +1835,13 @@ func evalExpr(e *fastExpr, root, dot fastVal, vars []fastVal) fastVal {
 		if !m.IsValid() {
 			return fastVal{}
 		}
-		return invokeReflectFunc(m, e.args, root, dot, vars)
+		return invokeReflectFunc(m, e.args, root, dot, vm)
 	default:
 		return fastVal{}
 	}
 }
 
-func invokeReflectFunc(fn reflect.Value, argExprs []*fastExpr, root, dot fastVal, vars []fastVal) fastVal {
+func invokeReflectFunc(fn reflect.Value, argExprs []*fastExpr, root, dot fastVal, vm *fastVMState) fastVal {
 	ft := fn.Type()
 	numOut := ft.NumOut()
 	if numOut != 1 && !(numOut == 2 && ft.Out(1).Implements(typeError)) {
@@ -1813,7 +1857,7 @@ func invokeReflectFunc(fn reflect.Value, argExprs []*fastExpr, root, dot fastVal
 	}
 	in := make([]reflect.Value, len(argExprs))
 	for i, arg := range argExprs {
-		v := evalExpr(arg, root, dot, vars).toAny()
+		v := evalExpr(arg, root, dot, vm).toAny()
 		var expectedType reflect.Type
 		if variadic && i >= ft.NumIn()-1 {
 			expectedType = ft.In(ft.NumIn() - 1).Elem()
