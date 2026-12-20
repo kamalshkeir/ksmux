@@ -276,13 +276,13 @@ func (sf *SpamFilter) checkEmailStructure(email *Email, result *SpamResult) {
 	sf.checkSuspiciousURLs(email, result)
 }
 
+var spamURLRe = regexp.MustCompile(`https?://[^\s<>"]+`)
+
 // checkSuspiciousURLs vérifie les URLs suspectes
 func (sf *SpamFilter) checkSuspiciousURLs(email *Email, result *SpamResult) {
 	content := email.BodyTXT + " " + email.BodyHTML
 
-	// Regex pour détecter les URLs
-	urlRegex := regexp.MustCompile(`https?://[^\s<>"]+`)
-	urls := urlRegex.FindAllString(content, -1)
+	urls := spamURLRe.FindAllString(content, -1)
 
 	suspiciousPatterns := []string{
 		"bit.ly", "tinyurl.com", "t.co", // URL shorteners

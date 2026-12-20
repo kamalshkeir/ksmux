@@ -138,3 +138,32 @@ func TestContextJsonContentType(t *testing.T) {
 		t.Fatalf("unexpected body: %q", rec.Body.String())
 	}
 }
+
+func TestToSlug(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"Hello World Go", "hello-world-go"},
+		{"Café Résumé", "cafe-resume"},
+		{"  --Hello,   World!--  ", "hello-world"},
+		{"&eacute;cole", "ecole"},
+		{"&Eacute;cole", "ecole"},
+		{"a &amp; b", "a-b"},
+		{"foo&#39;bar", "foo-bar"},
+		{"a\tb\nc", "a-b-c"},
+		{"100% Pure Go!", "100-pure-go"},
+		{"a/b_c", "a-b-c"},
+		{"---", ""},
+		{"", ""},
+	}
+	for _, tc := range tests {
+		got, err := ToSlug(tc.in)
+		if err != nil {
+			t.Fatalf("ToSlug(%q) unexpected error: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Errorf("ToSlug(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

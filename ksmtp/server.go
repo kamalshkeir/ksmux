@@ -1610,6 +1610,8 @@ func (ss *SmtpServer) signDKIM(emailData string) (string, error) {
 	return signedEmail, nil
 }
 
+var headerWhitespaceRe = regexp.MustCompile(`\s+`)
+
 // canonicalizeHeader performs relaxed canonicalization on a header
 func canonicalizeHeader(header string) string {
 	// Split header name and value
@@ -1622,8 +1624,7 @@ func canonicalizeHeader(header string) string {
 	value := strings.TrimSpace(parts[1])
 
 	// Collapse whitespace in value
-	re := regexp.MustCompile(`\s+`)
-	value = re.ReplaceAllString(value, " ")
+	value = headerWhitespaceRe.ReplaceAllString(value, " ")
 
 	return name + ":" + value
 }
