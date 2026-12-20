@@ -25,8 +25,9 @@ import (
 )
 
 var (
-	cachedTemplates = kmap.New[string, *template.Template]()
-	tempFunc        func() error
+	cachedTemplates     = kmap.New[string, *template.Template]()
+	cachedFastTemplates = kmap.New[string, *fastTemplate]()
+	tempFunc            func() error
 )
 
 // BeforeRenderHtml executed before every html render, you can use reqCtx.Value(key).(type.User) for example and add data to templates globaly
@@ -142,6 +143,12 @@ func (router *Router) LocalTemplates(pathToDir string) error {
 				}
 
 				cachedTemplates.Set(name, t)
+				if ft, ok := compileFastTemplate(t); ok {
+					cachedFastTemplates.Set(name, ft)
+				} else {
+					cachedFastTemplates.Delete(name)
+					lg.Debug("template fallback to html/template", "template", name)
+				}
 			}
 			return nil
 		})
@@ -208,6 +215,12 @@ func (router *Router) EmbededTemplates(template_embed embed.FS, rootDir string) 
 				}
 
 				cachedTemplates.Set(name, t)
+				if ft, ok := compileFastTemplate(t); ok {
+					cachedFastTemplates.Set(name, ft)
+				} else {
+					cachedFastTemplates.Delete(name)
+					lg.Debug("template fallback to html/template", "template", name)
+				}
 			}
 			return nil
 		})

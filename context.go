@@ -24,6 +24,20 @@ import (
 
 var contextPool sync.Pool
 
+const maxHTMLBufCap = 64 << 10
+
+var htmlBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 2048))
+	},
+}
+
+var dataMapPool = sync.Pool{
+	New: func() any {
+		return make(map[string]any, 16)
+	},
+}
+
 type ContextKey string
 
 func init() {
@@ -269,9 +283,10 @@ func (c *Context) JsonIndent(data any) {
 
 // Html return template_name with data to the client
 func (c *Context) Html(template_name string, data map[string]any) {
-	var buff bytes.Buffer
+	var pooledMap map[string]any
 	if data == nil {
-		data = make(map[string]any)
+		pooledMap = dataMapPool.Get().(map[string]any)
+		data = pooledMap
 	}
 	data["Request"] = c.Request
 	beforeRenderHtml.Range(func(key string, value func(c *Context, data *map[string]any)) bool {
@@ -279,18 +294,58 @@ func (c *Context) Html(template_name string, data map[string]any) {
 		return true
 	})
 
-	// Get the cached template
+	// Fast compiled bytecode path (zero reflect in render loop).
+	if ft, ok := cachedFastTemplates.Get(template_name); ok {
+		vm := ft.render(data)
+		if pooledMap != nil {
+			clear(pooledMap)
+			dataMapPool.Put(pooledMap)
+		}
+
+		c.SetHeader("Content-Type", "text/html; charset=utf-8")
+		if c.ResponseWriter.Header().Get("Content-Encoding") == "" {
+			c.SetHeader("Content-Length", strconv.Itoa(len(vm.buf)))
+		}
+		if c.status == 0 {
+			c.status = 200
+		}
+		c.SetStatus(c.status)
+
+		_, err := c.ResponseWriter.Write(vm.buf)
+		releaseFastVM(vm)
+		if lg.CheckError(err) {
+			return
+		}
+		return
+	}
+
+	// Fallback: standard html/template path.
 	tmpl, ok := cachedTemplates.Get(template_name)
 	if !ok {
+		if pooledMap != nil {
+			clear(pooledMap)
+			dataMapPool.Put(pooledMap)
+		}
 		c.status = http.StatusInternalServerError
 		lg.Error("template not found in cache", "template", template_name)
 		http.Error(c.ResponseWriter, fmt.Sprintf("template %s not found", template_name), c.status)
 		return
 	}
 
+	buff := htmlBufPool.Get().(*bytes.Buffer)
+	buff.Reset()
+
 	// Execute the template directly
-	err := tmpl.Execute(&buff, data)
+	err := tmpl.Execute(buff, data)
+	if pooledMap != nil {
+		clear(pooledMap)
+		dataMapPool.Put(pooledMap)
+	}
 	if lg.CheckError(err) {
+		if buff.Cap() <= maxHTMLBufCap {
+			buff.Reset()
+			htmlBufPool.Put(buff)
+		}
 		c.status = http.StatusInternalServerError
 		lg.Error("could not render", "err", err, "temp", template_name)
 		http.Error(c.ResponseWriter, fmt.Sprintf("could not render %s : %v", template_name, err), c.status)
@@ -298,12 +353,19 @@ func (c *Context) Html(template_name string, data map[string]any) {
 	}
 
 	c.SetHeader("Content-Type", "text/html; charset=utf-8")
+	if c.ResponseWriter.Header().Get("Content-Encoding") == "" {
+		c.SetHeader("Content-Length", strconv.Itoa(buff.Len()))
+	}
 	if c.status == 0 {
 		c.status = 200
 	}
 	c.SetStatus(c.status)
 
-	_, err = buff.WriteTo(c.ResponseWriter)
+	_, err = c.ResponseWriter.Write(buff.Bytes())
+	if buff.Cap() <= maxHTMLBufCap {
+		buff.Reset()
+		htmlBufPool.Put(buff)
+	}
 	if lg.CheckError(err) {
 		return
 	}
