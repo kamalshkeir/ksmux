@@ -63,38 +63,34 @@ func NewReadTask(conn *Conn, done chan readResult) *ReadTask {
 }
 
 func (t *ReadTask) Execute() error {
-	// Get buffer from pool
-	buf := bufferPool.Get().([]byte)
-	defer bufferPool.Put(buf)
-
 	messageType, r, err := t.conn.NextReader()
 	if err != nil {
-		t.done <- readResult{messageType: messageType, err: err}
+		select {
+		case t.done <- readResult{messageType: messageType, err: err}:
+		default:
+		}
 		return err
 	}
 
-	// Read into buffer
+	// io.ReadAll returns a freshly allocated slice owned by the caller, so no
+	// extra copy is needed.
 	data, err := io.ReadAll(r)
 	if err != nil {
-		t.done <- readResult{messageType: messageType, err: err}
+		select {
+		case t.done <- readResult{messageType: messageType, err: err}:
+		default:
+		}
 		return err
 	}
-
-	// Copy data to avoid race conditions
-	dataCopy := make([]byte, len(data))
-	copy(dataCopy, data)
 
 	select {
 	case t.done <- readResult{
 		messageType: messageType,
-		data:        dataCopy,
-		err:         err,
+		data:        data,
+		err:         nil,
 	}:
 	default:
-		// If we can't send the result immediately, keep trying
-		go func(result readResult) {
-			t.done <- result
-		}(readResult{messageType: messageType, data: dataCopy, err: err})
+		// Receiver already stopped waiting (e.g. timed out); avoid leaking a goroutine.
 	}
 
 	return nil

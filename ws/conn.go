@@ -42,9 +42,6 @@ const (
 
 	continuationFrame = 0
 	noFrame           = -1
-
-	// Constants for write handling
-	writeQueueSize = 4096
 )
 
 // Close codes defined in RFC 6455, section 11.7.
@@ -329,6 +326,50 @@ func (c *Conn) WriteMessageDirect(messageType int, data []byte) error {
 	return err
 }
 
+// BuildServerFrame builds an unmasked RFC 6455 server frame once so it can be
+// broadcast to many connections with WriteRawFrame without re-framing.
+func BuildServerFrame(messageType int, data []byte) []byte {
+	length := len(data)
+	headerSize := 2
+	if length >= 65536 {
+		headerSize = 10
+	} else if length > 125 {
+		headerSize = 4
+	}
+	frame := make([]byte, headerSize+length)
+	frame[0] = byte(messageType) | finalBit
+	pos := 2
+	if length >= 65536 {
+		frame[1] = 127
+		binary.BigEndian.PutUint64(frame[2:], uint64(length))
+		pos = 10
+	} else if length > 125 {
+		frame[1] = 126
+		binary.BigEndian.PutUint16(frame[2:], uint16(length))
+		pos = 4
+	} else {
+		frame[1] = byte(length)
+	}
+	copy(frame[pos:], data)
+	return frame
+}
+
+// WriteRawFrame writes a pre-framed WebSocket wire payload directly to the socket.
+func (c *Conn) WriteRawFrame(frame []byte) error {
+	c.writeErrMu.Lock()
+	if c.writeErr != nil {
+		err := c.writeErr
+		c.writeErrMu.Unlock()
+		return err
+	}
+	c.writeErrMu.Unlock()
+
+	c.writeMu.Lock()
+	_, err := c.conn.Write(frame)
+	c.writeMu.Unlock()
+	return err
+}
+
 // ReadMessage is a helper method for getting a reader using NextReader and
 // reading from that reader to a buffer.
 func (c *Conn) ReadMessage() (messageType int, p []byte, err error) {
@@ -361,11 +402,8 @@ type Conn struct {
 	writeMu        sync.Mutex // Protects concurrent writes to conn
 	writeBuf       []byte
 	bufferPool     BufferPool
-	writeBufSize   int
-	writeDeadline  time.Time
-	writeQueue     chan *writeRequest // Primary write queue
-	writeQueueMu   sync.Mutex         // Protects writeQueue close operation
-	writeQueueDone bool               // Tracks if writeQueue is closed
+	writeBufSize  int
+	writeDeadline time.Time
 
 	// Read fields
 	readErr       error
@@ -468,17 +506,11 @@ func newConn(conn net.Conn, isServer bool, readBufferSize, writeBufferSize int, 
 		isServer:       isServer,
 		br:             br,
 		conn:           conn,
-		readFinal:      true,
-		writeBuf:       writeBuf,
-		bufferPool:     writeBufferPool,
-		writeBufSize:   writeBufferSize,
-		writeQueue:     make(chan *writeRequest, writeQueueSize),
-		writeQueueMu:   sync.Mutex{},
-		writeQueueDone: false,
+		readFinal:    true,
+		writeBuf:     writeBuf,
+		bufferPool:   writeBufferPool,
+		writeBufSize: writeBufferSize,
 	}
-
-	// Start the write loop
-	go c.writeLoop()
 
 	// Initialize handlers
 	c.SetPingHandler(nil)
@@ -645,9 +677,6 @@ func (c *Conn) WriteJSONBatch(messages []interface{}) error {
 
 // Close closes the connection and stops all writers
 func (c *Conn) Close() error {
-	if c.writeQueue != nil {
-		c.closeWriteQueue()
-	}
 	if c.messageReader != nil {
 		c.messageReader.Close()
 		c.messageReader = nil
@@ -1412,124 +1441,4 @@ func (c *Conn) setReadRemaining(n int64) error {
 func (c *Conn) SetWriteDeadline(t time.Time) error {
 	c.writeDeadline = t
 	return c.conn.SetWriteDeadline(t)
-}
-
-// writeLoop handles all writes to the WebSocket connection
-func (c *Conn) writeLoop() {
-	// Pre-allocate buffers with larger capacity for better performance
-	frames := make([][]byte, 0, 2000) // Doubled capacity
-	doneChans := make([]chan error, 0, 2000)
-	var currentDeadline time.Time
-
-	flushFrames := func() error {
-		if len(frames) == 0 {
-			return nil
-		}
-
-		// Write all buffered frames with a single deadline
-		c.conn.SetWriteDeadline(currentDeadline)
-		var err error
-
-		// Calculate total size and pre-allocate a single buffer
-		totalSize := 0
-		for _, frame := range frames {
-			totalSize += len(frame)
-		}
-
-		// For very large batches, split into smaller chunks
-		if totalSize > 1<<20 { // 1MB threshold
-			// Process in ~1MB chunks
-			chunkSize := 0
-			start := 0
-			for i, frame := range frames {
-				chunkSize += len(frame)
-				if chunkSize >= 1<<20 || i == len(frames)-1 {
-					// Write this chunk
-					chunk := make([]byte, 0, chunkSize)
-					for _, f := range frames[start : i+1] {
-						chunk = append(chunk, f...)
-					}
-					_, err = c.conn.Write(chunk)
-					if err != nil {
-						break
-					}
-					start = i + 1
-					chunkSize = 0
-				}
-			}
-		} else {
-			// Single write for smaller batches
-			combinedFrame := make([]byte, 0, totalSize)
-			for _, frame := range frames {
-				combinedFrame = append(combinedFrame, frame...)
-			}
-			_, err = c.conn.Write(combinedFrame)
-		}
-
-		if err != nil {
-			c.writeErrMu.Lock()
-			c.writeErr = err
-			c.writeErrMu.Unlock()
-		}
-
-		// Signal completion to all waiting writers
-		for _, done := range doneChans {
-			select {
-			case done <- err:
-			default:
-			}
-			close(done)
-		}
-
-		// Reset buffers but keep capacity
-		frames = frames[:0]
-		doneChans = doneChans[:0]
-		currentDeadline = time.Time{}
-		return err
-	}
-
-	for req := range c.writeQueue {
-		if req == nil {
-			continue
-		}
-
-		// Add frames and done channel to buffers
-		frames = append(frames, req.frames...)
-		doneChans = append(doneChans, req.done)
-		if currentDeadline.IsZero() || req.deadline.Before(currentDeadline) {
-			currentDeadline = req.deadline
-		}
-
-		// Flush when:
-		// 1. Buffer is getting full (2000 frames)
-		// 2. Queue is empty and we have frames
-		// 3. Next deadline is within 25ms (reduced from 50ms)
-		// 4. Total size exceeds 1MB
-		totalSize := 0
-		for _, frame := range frames {
-			totalSize += len(frame)
-		}
-
-		if len(frames) >= 2000 ||
-			(len(frames) > 0 && len(c.writeQueue) == 0) ||
-			time.Until(currentDeadline) < 25*time.Millisecond ||
-			totalSize >= 1<<20 {
-			if err := flushFrames(); err != nil {
-				return
-			}
-		}
-	}
-
-	// Final flush of any remaining frames
-	flushFrames()
-}
-
-// closeWriteQueue safely closes the writeQueue channel if not already closed
-func (c *Conn) closeWriteQueue() {
-	c.writeQueueMu.Lock()
-	defer c.writeQueueMu.Unlock()
-	if !c.writeQueueDone {
-		close(c.writeQueue)
-		c.writeQueueDone = true
-	}
 }

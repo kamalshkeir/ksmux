@@ -181,11 +181,10 @@ func (sb *ServerBus) PublishToIDWithAck(clientID string, data any, timeout time.
 	// Publier avec ACK
 	ack := sb.Bus.publishWithAck(tempTopic, msgToSend, timeout)
 
-	// Nettoyer après timeout
-	go func() {
-		time.Sleep(timeout + time.Second)
+	// Nettoyer après timeout sans bloquer une goroutine
+	time.AfterFunc(timeout+time.Second, func() {
 		sb.Bus.unsubscribeWebSocket(clientID, tempTopic)
-	}()
+	})
 
 	return ack
 }

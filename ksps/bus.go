@@ -11,8 +11,11 @@ import (
 	"github.com/kamalshkeir/ksmux/ws"
 )
 
-type writePoolData struct {
-	buf []byte
+var wsConnSlicePool = sync.Pool{
+	New: func() any {
+		s := make([]*wsConnection, 0, 64)
+		return &s
+	},
 }
 
 func init() {
@@ -21,7 +24,6 @@ func init() {
 		ReadBufferSize:    8192,  // 8KB - optimal for most messages
 		WriteBufferSize:   8192,  // 8KB - matches read buffer
 		HandshakeTimeout:  10 * time.Second,
-		WriteBufferPool:   &sync.Pool{New: func() interface{} { return writePoolData{buf: make([]byte, 8192)} }},
 	}
 }
 
@@ -45,18 +47,18 @@ func New() *Bus {
 	return ps
 }
 
-// Close - Ferme le bus et arrête toutes les goroutines
+// Close - Ferme le bus et arrête toutes les goroutines (idempotent)
 func (ps *Bus) Close() {
-	close(ps.done)
-	ps.closeAllWebSocketConnections()
-	ps.workers.close()
+	ps.closeOnce.Do(func() {
+		close(ps.done)
+		ps.closeAllWebSocketConnections()
+		ps.workers.close()
+	})
 }
 
 // Stop - Alias to Close
 func (ps *Bus) Stop() {
-	close(ps.done)
-	ps.closeAllWebSocketConnections()
-	ps.workers.close()
+	ps.Close()
 }
 
 // Subscribe - Souscription ultra-rapide avec weak pointers
@@ -338,12 +340,9 @@ func (ack *Ack) Cancel() {
 	ack.bus.cancelAck(ack.id)
 }
 
-// close - Ferme le worker pool
+// close - Ferme le worker pool sans fermer les channels (évite send-on-closed-channel)
 func (wp *workerPool) close() {
 	close(wp.done)
-	for i := 0; i < wp.size; i++ {
-		close(wp.workers[i])
-	}
 }
 
 // publishToWebSocket - Publication optimisée vers WebSocket avec batching
@@ -370,8 +369,10 @@ func (ps *Bus) publishToWebSocket(topic string, data any, wsTopicData *wsTopicDa
 		return
 	}
 
-	// Multiple connections: copy to avoid holding lock
-	connections := make([]*wsConnection, 0, numConns)
+	// Multiple connections: copy into a pooled slice to avoid holding the lock
+	// or allocating per broadcast.
+	connsPtr := wsConnSlicePool.Get().(*[]*wsConnection)
+	connections := (*connsPtr)[:0]
 	for _, conn := range wsTopicData.connections {
 		if conn.active.Load() {
 			connections = append(connections, conn)
@@ -379,32 +380,36 @@ func (ps *Bus) publishToWebSocket(topic string, data any, wsTopicData *wsTopicDa
 	}
 	wsTopicData.mu.RUnlock()
 
-	// Envoyer directement via le BatchWriter de chaque connexion
+	if len(connections) == 0 {
+		*connsPtr = connections[:0]
+		wsConnSlicePool.Put(connsPtr)
+		return
+	}
+
+	// Marshal JSON and build the RFC 6455 server frame once for all subscribers.
+	if len(connections) > 1 {
+		bufPtr := kspsBufPool.Get().(*[]byte)
+		raw := msg.MarshalKSMUXTo((*bufPtr)[:0])
+		msg.rawFrame = ws.BuildServerFrame(1, raw)
+		*bufPtr = raw[:0]
+		kspsBufPool.Put(bufPtr)
+	}
+
 	for _, conn := range connections {
 		ps.sendToWebSocket(conn, msg)
 	}
+
+	clear(connections)
+	*connsPtr = connections[:0]
+	wsConnSlicePool.Put(connsPtr)
 }
 
 // sendToWebSocket - Envoi optimisé vers une connexion WebSocket avec batching
 func (ps *Bus) sendToWebSocket(conn *wsConnection, msg WsMessage) {
-	if !conn.active.Load() {
+	if !conn.active.Load() || conn.batchWriter == nil {
 		return
 	}
-
-	// Utiliser le BatchWriter si disponible
-	if conn.batchWriter != nil {
-		// Send avec backpressure - ne drop pas les messages
-		conn.batchWriter.Send(msg)
-		return
-	}
-
-	// Fallback vers le channel si pas de batch writer
-	select {
-	case conn.sendCh <- msg:
-	default:
-		// Channel plein, on essaie de l'envoyer directement
-		// (cas rare si le BatchWriter n'est pas configuré)
-	}
+	conn.batchWriter.Send(msg)
 }
 
 // subscribeWebSocket - Souscription WebSocket optimisée
@@ -457,15 +462,10 @@ func (ps *Bus) registerWebSocket(clientID string, wsConn *ws.Conn) *wsConnection
 			id:          clientID,
 			conn:        wsConn,
 			topics:      make(map[unique.Handle[string]]bool),
-			sendCh:      make(chan WsMessage, 1024), // Fallback channel
-			stopCh:      make(chan struct{}),
-			batchWriter: NewBatchWriter(wsConn, 16384, 64, time.Millisecond),
+			batchWriter: NewBatchWriter(wsConn, 1024, 64, time.Millisecond),
 		}
 		conn.active.Store(true)
 		ps.wsConns[clientID] = conn
-		// BatchWriter handles its own goroutine, no need for wsConnectionSender
-		// but we keep it for fallback compatibility
-		go ps.wsConnectionSender(conn)
 	} else if conn.conn != wsConn {
 		// Reconnexion éclair - update connection and restart BatchWriter
 		conn.mu.Lock()
@@ -477,14 +477,8 @@ func (ps *Bus) registerWebSocket(clientID string, wsConn *ws.Conn) *wsConnection
 		if oldWriter != nil {
 			go oldWriter.Close() // Close async to avoid blocking
 		}
-		conn.batchWriter = NewBatchWriter(wsConn, 16384, 64, time.Millisecond)
-
-		if !conn.active.Load() {
-			conn.active.Store(true)
-			conn.sendCh = make(chan WsMessage, 1024)
-			conn.stopCh = make(chan struct{})
-			go ps.wsConnectionSender(conn)
-		}
+		conn.batchWriter = NewBatchWriter(wsConn, 1024, 64, time.Millisecond)
+		conn.active.Store(true)
 		conn.mu.Unlock()
 
 		if oldSocket != nil {
@@ -542,66 +536,6 @@ func (ps *Bus) unsubscribeWebSocket(clientID, topic string) {
 			wsTopic.mu.RUnlock()
 		}
 		ps.mu.Unlock()
-	}
-}
-
-// wsConnectionSender - Drain final avant fermeture
-func (ps *Bus) wsConnectionSender(conn *wsConnection) {
-	defer func() {
-		// DRAINAGE FINAL : envoyer les messages restants dans le buffer
-		ticker := time.NewTicker(1000 * time.Millisecond) // Max 1s pour vider le buffer
-		defer ticker.Stop()
-	loop:
-		for {
-			select {
-			case msg, ok := <-conn.sendCh:
-				if !ok {
-					break loop
-				}
-				ps.internalSendMessage(conn, msg)
-			case <-ticker.C:
-				break loop
-			default:
-				break loop
-			}
-		}
-	}()
-
-	for {
-		select {
-		case <-ps.done:
-			return
-		case <-conn.stopCh:
-			return
-		case msg, ok := <-conn.sendCh:
-			if !ok {
-				return
-			}
-			ps.internalSendMessage(conn, msg)
-		}
-	}
-}
-
-func (ps *Bus) internalSendMessage(conn *wsConnection, msg WsMessage) {
-	defer func() { recover() }() // Protection contre socket corrompue/mockée sans deadlines
-
-	conn.mu.RLock()
-	socket := conn.conn
-	conn.mu.RUnlock()
-
-	if socket == nil {
-		return
-	}
-
-	socket.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	if err := socket.WriteJSON(msg); err != nil {
-		conn.mu.RLock()
-		isSameSocket := conn.conn == socket
-		conn.mu.RUnlock()
-
-		if isSameSocket {
-			go ps.cleanupWebSocketClient(conn.id, socket)
-		}
 	}
 }
 
@@ -916,13 +850,6 @@ func (ps *Bus) cleanupWebSocketClient(clientID string, socket *ws.Conn) {
 		if conn.batchWriter != nil {
 			go conn.batchWriter.Close() // Async to avoid blocking
 		}
-		if conn.stopCh != nil {
-			select {
-			case <-conn.stopCh:
-			default:
-				close(conn.stopCh)
-			}
-		}
 		delete(ps.wsConns, clientID)
 	} else {
 		ps.wsConnsMu.Unlock()
@@ -1111,13 +1038,6 @@ func (ps *Bus) closeAllWebSocketConnections() {
 		// Close BatchWriter to drain pending messages
 		if conn.batchWriter != nil {
 			conn.batchWriter.Close()
-		}
-		if conn.stopCh != nil {
-			select {
-			case <-conn.stopCh:
-			default:
-				close(conn.stopCh)
-			}
 		}
 		delete(ps.wsConns, clientID)
 	}

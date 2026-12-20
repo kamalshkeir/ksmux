@@ -35,6 +35,7 @@ func ReleaseWsMessage(m *WsMessage) {
 	m.AckID = ""
 	m.Status = nil
 	m.Responses = nil
+	m.rawFrame = nil
 	wsMessagePool.Put(m)
 }
 
@@ -67,7 +68,8 @@ type Bus struct {
 	workers *workerPool
 
 	// Done channel pour arrêter les goroutines
-	done chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
 // dataTopic - Optimisé pour cache locality
@@ -100,9 +102,7 @@ type wsConnection struct {
 	id          string
 	conn        *ws.Conn
 	topics      map[unique.Handle[string]]bool // topics subscribed
-	sendCh      chan WsMessage                 // buffered channel pour async send (fallback)
-	stopCh      chan struct{}
-	batchWriter *BatchWriter // High-performance batched writer
+	batchWriter *BatchWriter                   // High-performance batched writer
 	active      atomic.Bool
 	mu          sync.RWMutex
 }
@@ -118,6 +118,7 @@ type WsMessage struct {
 	Error     string                 `json:"error,omitempty"` // Pour compatibilité messages d'erreur
 	AckID     string                 `json:"ack_id,omitempty"`
 	Status    map[string]bool        `json:"status,omitempty"`
+	rawFrame  []byte                 // optional pre-framed server WS payload for broadcasts
 	Responses map[string]AckResponse `json:"responses,omitempty"`
 }
 

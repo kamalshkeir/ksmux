@@ -56,9 +56,10 @@ type messageRing struct {
 	tail atomic.Uint64
 	_    [cacheLineSize - 8]byte
 
-	// Signaling for efficient waiting
-	mu   sync.Mutex
-	cond *sync.Cond
+	// Signaling for efficient idle waiting
+	waiting atomic.Bool
+	mu      sync.Mutex
+	cond    *sync.Cond
 }
 
 // NewBatchWriter creates a new high-performance batch writer
@@ -143,8 +144,14 @@ func (bw *BatchWriter) Send(msg WsMessage) bool {
 			pooledMsg.AckID = msg.AckID
 			pooledMsg.Status = msg.Status
 			pooledMsg.Responses = msg.Responses
+			pooledMsg.rawFrame = msg.rawFrame
 
 			ring.buffer[head].Store(pooledMsg)
+			if ring.waiting.Load() {
+				ring.mu.Lock()
+				ring.cond.Signal()
+				ring.mu.Unlock()
+			}
 			return true
 		}
 		// CAS failed, another producer won - retry
@@ -182,8 +189,14 @@ func (bw *BatchWriter) TrySend(msg WsMessage) bool {
 		pooledMsg.AckID = msg.AckID
 		pooledMsg.Status = msg.Status
 		pooledMsg.Responses = msg.Responses
+		pooledMsg.rawFrame = msg.rawFrame
 
 		ring.buffer[head].Store(pooledMsg)
+		if ring.waiting.Load() {
+			ring.mu.Lock()
+			ring.cond.Signal()
+			ring.mu.Unlock()
+		}
 		return true
 	}
 
@@ -195,6 +208,7 @@ func (bw *BatchWriter) processBatches() {
 	defer bw.wg.Done()
 
 	batch := make([]*WsMessage, 0, bw.batchSize)
+	ring := bw.ring
 
 	for {
 		// Check if we should stop
@@ -215,9 +229,20 @@ func (bw *BatchWriter) processBatches() {
 			continue
 		}
 
-		// No messages - tiny yield to avoid busy spinning
-		// Using Gosched instead of cond.Wait for better responsiveness
-		runtime.Gosched()
+		// If a producer advanced head but hasn't stored the pointer yet, yield briefly.
+		if ring.head.Load() != ring.tail.Load() {
+			runtime.Gosched()
+			continue
+		}
+
+		// Park on condvar while idle (0% CPU instead of Gosched spin loop).
+		ring.mu.Lock()
+		ring.waiting.Store(true)
+		if bw.active.Load() && ring.head.Load() == ring.tail.Load() {
+			ring.cond.Wait()
+		}
+		ring.waiting.Store(false)
+		ring.mu.Unlock()
 	}
 }
 
@@ -244,14 +269,16 @@ func (bw *BatchWriter) collectBatch(batch []*WsMessage) []*WsMessage {
 		available = bw.batchSize
 	}
 
-	// Collect messages
+	// Collect contiguous completed messages; stop at the first nil slot so tail
+	// never skips an in-flight producer that already advanced head.
 	for i := 0; i < available; i++ {
 		idx := (tail + uint64(i)) & ring.mask
 		ptr := ring.buffer[idx].Load()
-		if ptr != nil {
-			batch = append(batch, ptr)
-			ring.buffer[idx].Store(nil) // Clear for GC
+		if ptr == nil {
+			break
 		}
+		batch = append(batch, ptr)
+		ring.buffer[idx].Store(nil) // Clear for GC
 	}
 
 	// Update tail
@@ -273,18 +300,21 @@ func (bw *BatchWriter) sendBatch(batch []*WsMessage) {
 	bufPtr := kspsBufPool.Get().(*[]byte)
 	buf := (*bufPtr)[:0]
 
-	// Send each message using zero-copy serialization
-	for _, msg := range batch {
-		// Serialize directly to pooled buffer (zero-copy)
-		buf = msg.MarshalKSMUXTo(buf[:0])
-
-		// Write raw bytes directly to WebSocket using pooled frame buffer
-		if err := bw.conn.WriteMessageDirect(1, buf); err != nil { // 1 = TextMessage
-			// Return buffers to pool before returning
+	// Send each message using pre-framed broadcast payload when available,
+	// falling back to zero-copy serialization into the pooled buffer.
+	for i, msg := range batch {
+		var err error
+		if msg.rawFrame != nil {
+			err = bw.conn.WriteRawFrame(msg.rawFrame)
+		} else {
+			buf = msg.MarshalKSMUXTo(buf[:0])
+			err = bw.conn.WriteMessageDirect(1, buf) // 1 = TextMessage
+		}
+		if err != nil {
 			*bufPtr = buf[:0]
 			kspsBufPool.Put(bufPtr)
-			// Also release any remaining pooled messages
-			for _, m := range batch {
+			// Only release messages from i onward to avoid double-releasing 0..i-1.
+			for _, m := range batch[i:] {
 				ReleaseWsMessage(m)
 			}
 			return
@@ -359,7 +389,7 @@ func NewBatchedWSConnection(id string, conn *ws.Conn) *BatchedWSConnection {
 		id:     id,
 		conn:   conn,
 		topics: make(map[any]bool),
-		writer: NewBatchWriter(conn, 16384, 64, time.Millisecond),
+		writer: NewBatchWriter(conn, 1024, 64, time.Millisecond),
 	}
 	bwc.active.Store(true)
 	return bwc
@@ -437,109 +467,85 @@ func NewFastMPMC[T any](size int) *FastMPMC[T] {
 // Push adds an item to the queue with backpressure
 func (q *FastMPMC[T]) Push(item T) bool {
 	for spins := 0; ; spins++ {
-		head := q.head.Load()
-		tail := q.tail.Load()
-
-		nextHead := (head + 1) & q.mask
-		if nextHead == tail {
-			if spins > maxSpinCount*4 {
-				return false
-			}
-			if spins > maxSpinCount {
-				runtime.Gosched()
-			}
-			continue
-		}
-
-		if q.head.CompareAndSwap(head, nextHead) {
-			ptr := &item
-			q.buffer[head].Store(ptr)
-			q.mu.Lock()
-			q.cond.Signal()
-			q.mu.Unlock()
+		if q.TryPush(item) {
 			return true
+		}
+		if spins > maxSpinCount*4 {
+			return false
+		}
+		if spins > maxSpinCount {
+			runtime.Gosched()
 		}
 	}
 }
 
 // TryPush attempts to add an item without blocking
 func (q *FastMPMC[T]) TryPush(item T) bool {
+	q.mu.Lock()
 	head := q.head.Load()
 	tail := q.tail.Load()
-
 	nextHead := (head + 1) & q.mask
 	if nextHead == tail {
+		q.mu.Unlock()
 		return false
 	}
-
-	if q.head.CompareAndSwap(head, nextHead) {
-		ptr := &item
-		q.buffer[head].Store(ptr)
-		q.mu.Lock()
-		q.cond.Signal()
-		q.mu.Unlock()
-		return true
-	}
-	return false
+	ptr := &item
+	q.buffer[head].Store(ptr)
+	q.head.Store(nextHead)
+	q.cond.Signal()
+	q.mu.Unlock()
+	return true
 }
 
 // Pop removes and returns an item from the queue
 func (q *FastMPMC[T]) Pop() (T, bool) {
 	var zero T
-
-	for spins := 0; ; spins++ {
-		tail := q.tail.Load()
-		head := q.head.Load()
-
-		if tail == head {
-			return zero, false
-		}
-
-		nextTail := (tail + 1) & q.mask
-		if q.tail.CompareAndSwap(tail, nextTail) {
-			ptr := q.buffer[tail].Load()
-			if ptr != nil {
-				q.buffer[tail].Store(nil)
-				return *ptr, true
-			}
-		}
-
-		if spins > maxSpinCount {
-			runtime.Gosched()
-			spins = 0
-		}
+	q.mu.Lock()
+	tail := q.tail.Load()
+	head := q.head.Load()
+	if tail == head {
+		q.mu.Unlock()
+		return zero, false
 	}
+	ptr := q.buffer[tail].Swap(nil)
+	q.tail.Store((tail + 1) & q.mask)
+	q.mu.Unlock()
+	if ptr == nil {
+		return zero, false
+	}
+	return *ptr, true
 }
 
 // PopBatch removes multiple items at once
 func (q *FastMPMC[T]) PopBatch(dst []T) int {
-	tail := q.tail.Load()
-	head := q.head.Load()
-
-	available := int((head - tail) & q.mask)
-	if available == 0 {
+	if len(dst) == 0 {
 		return 0
 	}
-
+	q.mu.Lock()
+	tail := q.tail.Load()
+	head := q.head.Load()
+	available := int((head - tail) & q.mask)
+	if available == 0 {
+		q.mu.Unlock()
+		return 0
+	}
 	if available > len(dst) {
 		available = len(dst)
 	}
-
 	count := 0
 	for i := 0; i < available; i++ {
 		idx := (tail + uint64(i)) & q.mask
-		ptr := q.buffer[idx].Load()
-		if ptr != nil {
-			dst[count] = *ptr
-			q.buffer[idx].Store(nil)
-			count++
+		ptr := q.buffer[idx].Swap(nil)
+		if ptr == nil {
+			break
 		}
+		dst[count] = *ptr
+		count++
 	}
-
 	if count > 0 {
 		q.tail.Store((tail + uint64(count)) & q.mask)
 	}
-
+	q.mu.Unlock()
 	return count
 }
 

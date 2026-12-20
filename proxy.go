@@ -6,13 +6,37 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kamalshkeir/lg"
 )
 
+const proxyBufferSize = 32 * 1024
+
+type proxyBufPool struct {
+	pool sync.Pool
+}
+
+func (p *proxyBufPool) Get() []byte {
+	if bp, ok := p.pool.Get().(*[]byte); ok {
+		return *bp
+	}
+	return make([]byte, proxyBufferSize)
+}
+
+func (p *proxyBufPool) Put(b []byte) {
+	if cap(b) >= proxyBufferSize {
+		b = b[:proxyBufferSize]
+		p.pool.Put(&b)
+	}
+}
+
+var defaultProxyBufferPool = &proxyBufPool{}
+
 func newConfiguredProxy(urll *url.URL) *httputil.ReverseProxy {
 	proxy := httputil.NewSingleHostReverseProxy(urll)
+	proxy.BufferPool = defaultProxyBufferPool
 	proxy.Transport = &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
