@@ -242,11 +242,13 @@ func compileFastTemplateWithReason(t *template.Template) (*fastTemplate, string)
 	}
 
 	c := &fastCompiler{
-		trees:    trees,
-		funcMap:  functions,
-		varSlots: make(map[string]int),
-		inlining: make(map[string]bool),
-		ctx:      ctxText,
+		trees:       trees,
+		funcMap:     functions,
+		varSlots:    make(map[string]int),
+		varOverlays: make(map[string]map[string]*fastExpr),
+		virtualVars: scanVirtualMapKVVars(t.Tree.Root),
+		inlining:    make(map[string]bool),
+		ctx:         ctxText,
 	}
 
 	if !c.compileList(t.Tree.Root) {
@@ -267,30 +269,36 @@ func compileFastTemplateWithReason(t *template.Template) (*fastTemplate, string)
 type scopeFrame struct {
 	parent   *scopeFrame
 	dotAlias *fastExpr
-	// overlay maps virtual field names (from inlined mapKV calls) directly
-	// to caller expressions so no map is allocated at render time.
+	// overlay maps virtual field names (from inlined mapKV calls or virtualized
+	// mapKV variables) directly to pre-evaluated VM var expressions so no map is
+	// allocated at render time.
 	overlay map[string]*fastExpr
+	// rootOverlay preserves "$" field lookups inside an inlined mapKV template
+	// even when "." changes inside a nested range or with block.
+	rootOverlay map[string]*fastExpr
 }
 
 type fastCompiler struct {
-	trees     map[string]*parse.Tree
-	funcMap   template.FuncMap
-	code      []fastInstr
-	pending   []byte
-	varSlots  map[string]int
-	numVars   int
-	inlining  map[string]bool
-	depth     int
-	maxDepth  int
-	ctx       htmlCtx
-	tagBuf    string
-	attrBuf   string
-	attrStart bool
-	attrJSStr byte
-	attrJSEsc bool
-	jsEsc     bool
-	scope     *scopeFrame
-	reason    string
+	trees       map[string]*parse.Tree
+	funcMap     template.FuncMap
+	code        []fastInstr
+	pending     []byte
+	varSlots    map[string]int
+	varOverlays map[string]map[string]*fastExpr
+	virtualVars map[string]bool
+	numVars     int
+	inlining    map[string]bool
+	depth       int
+	maxDepth    int
+	ctx         htmlCtx
+	tagBuf      string
+	attrBuf     string
+	attrStart   bool
+	attrJSStr   byte
+	attrJSEsc   bool
+	jsEsc       bool
+	scope       *scopeFrame
+	reason      string
 }
 
 func (c *fastCompiler) fail(msg string) bool {
@@ -325,16 +333,6 @@ func (c *fastCompiler) emit(instr fastInstr) int {
 	c.flushStatic()
 	idx := len(c.code)
 	c.code = append(c.code, instr)
-	return idx
-}
-
-func (c *fastCompiler) slotForVar(name string) int {
-	if idx, ok := c.varSlots[name]; ok {
-		return idx
-	}
-	idx := c.numVars
-	c.numVars++
-	c.varSlots[name] = idx
 	return idx
 }
 
@@ -502,11 +500,32 @@ func (c *fastCompiler) compileNode(n parse.Node) bool {
 			if varName == "$" {
 				return false
 			}
+			if !node.Pipe.IsAssign && c.virtualVars[varName] {
+				if pairs, ok := extractMapKVPairsFromDecl(node.Pipe); ok {
+					overlay, ok := c.compileMapKVPairsToSlots(pairs)
+					if !ok {
+						return false
+					}
+					c.varOverlays[varName] = overlay
+					delete(c.varSlots, varName)
+					return true
+				}
+			}
 			expr, ok := c.compilePipe(node.Pipe)
 			if !ok {
 				return false
 			}
-			slot := c.slotForVar(varName)
+			var slot int
+			if node.Pipe.IsAssign {
+				existing, exists := c.varSlots[varName]
+				if !exists {
+					return false
+				}
+				slot = existing
+			} else {
+				delete(c.varOverlays, varName)
+				slot = c.newLoopSlot(varName)
+			}
 			c.emit(fastInstr{op: opSetVar, slot: slot, expr: expr})
 			return true
 		}
@@ -526,25 +545,32 @@ func (c *fastCompiler) compileNode(n parse.Node) bool {
 		return true
 
 	case *parse.IfNode:
+		if node.Pipe == nil || len(node.Pipe.Decl) > 0 {
+			return false
+		}
 		cond, ok := c.compilePipe(node.Pipe)
 		if !ok {
 			return false
 		}
 		savedCtx, savedTag, savedAttr := c.ctx, c.tagBuf, c.attrBuf
 		savedAttrStart, savedAttrJSStr, savedAttrJSEsc, savedJSEsc := c.attrStart, c.attrJSStr, c.attrJSEsc, c.jsEsc
+		savedVars, savedOverlays := c.snapshotLexicalVars()
 		jfIdx := c.emit(fastInstr{op: opJumpIfFalse, expr: cond})
 		if !c.compileList(node.List) {
 			return false
 		}
+		c.restoreLexicalVars(savedVars, savedOverlays)
 		if node.ElseList != nil {
 			ctxAfterIf, tagAfterIf, attrAfterIf := c.ctx, c.tagBuf, c.attrBuf
 			jEndIdx := c.emit(fastInstr{op: opJump})
 			c.code[jfIdx].target = len(c.code)
 			c.ctx, c.tagBuf, c.attrBuf = savedCtx, savedTag, savedAttr
 			c.attrStart, c.attrJSStr, c.attrJSEsc, c.jsEsc = savedAttrStart, savedAttrJSStr, savedAttrJSEsc, savedJSEsc
+			elseVars, elseOverlays := c.snapshotLexicalVars()
 			if !c.compileList(node.ElseList) {
 				return false
 			}
+			c.restoreLexicalVars(elseVars, elseOverlays)
 			if !sameHTMLCtx(c.ctx, c.tagBuf, c.attrBuf, ctxAfterIf, tagAfterIf, attrAfterIf) {
 				if c.ctx == ctxAttrUnquoted && ctxAfterIf == ctxAttrUnquoted && c.tagBuf == tagAfterIf &&
 					(c.attrBuf == "" || isSafeBoolAttrName(c.attrBuf)) && (attrAfterIf == "" || isSafeBoolAttrName(attrAfterIf)) {
@@ -571,11 +597,7 @@ func (c *fastCompiler) compileNode(n parse.Node) bool {
 		return true
 
 	case *parse.RangeNode:
-		if node.Pipe == nil || len(node.Pipe.Decl) > 2 {
-			return false
-		}
-		if c.scope != nil && c.scope.overlay != nil {
-			// Dot changes inside range; fall back when combined with mapKV overlay.
+		if node.Pipe == nil || len(node.Pipe.Decl) > 2 || node.Pipe.IsAssign {
 			return false
 		}
 		expr, ok := c.compilePipe(node.Pipe)
@@ -583,17 +605,14 @@ func (c *fastCompiler) compileNode(n parse.Node) bool {
 			return false
 		}
 		keySlot, valSlot := -1, -1
-		var savedVars map[string]int
+		savedVars, savedOverlays := c.snapshotLexicalVars()
 		if len(node.Pipe.Decl) > 0 {
-			savedVars = make(map[string]int, len(c.varSlots))
-			for k, v := range c.varSlots {
-				savedVars[k] = v
-			}
 			if len(node.Pipe.Decl) == 1 {
 				name := node.Pipe.Decl[0].Ident[0]
 				if name == "$" {
 					return false
 				}
+				delete(c.varOverlays, name)
 				valSlot = c.newLoopSlot(name)
 			} else {
 				kName := node.Pipe.Decl[0].Ident[0]
@@ -601,6 +620,8 @@ func (c *fastCompiler) compileNode(n parse.Node) bool {
 				if kName == "$" || vName == "$" {
 					return false
 				}
+				delete(c.varOverlays, kName)
+				delete(c.varOverlays, vName)
 				keySlot = c.newLoopSlot(kName)
 				valSlot = c.newLoopSlot(vName)
 			}
@@ -609,12 +630,16 @@ func (c *fastCompiler) compileNode(n parse.Node) bool {
 		savedCtx, savedTag, savedAttr := c.ctx, c.tagBuf, c.attrBuf
 		savedAttrStart, savedJSEsc := c.attrStart, c.jsEsc
 		rbIdx := c.emit(fastInstr{op: opRangeBegin, expr: expr, keySlot: keySlot, valSlot: valSlot})
+		prevScope := c.scope
+		if prevScope != nil && prevScope.overlay != nil {
+			c.scope = &scopeFrame{parent: prevScope, rootOverlay: prevScope.rootOverlay}
+		}
 		if !c.compileList(node.List) {
+			c.scope = prevScope
 			return false
 		}
-		if savedVars != nil {
-			c.varSlots = savedVars
-		}
+		c.scope = prevScope
+		c.restoreLexicalVars(savedVars, savedOverlays)
 		if !sameHTMLCtx(c.ctx, c.tagBuf, c.attrBuf, savedCtx, savedTag, savedAttr) {
 			return false
 		}
@@ -624,9 +649,11 @@ func (c *fastCompiler) compileNode(n parse.Node) bool {
 			c.code[rbIdx].target = len(c.code)
 			c.ctx, c.tagBuf, c.attrBuf = savedCtx, savedTag, savedAttr
 			c.attrStart, c.jsEsc = savedAttrStart, savedJSEsc
+			elseVars, elseOverlays := c.snapshotLexicalVars()
 			if !c.compileList(node.ElseList) {
 				return false
 			}
+			c.restoreLexicalVars(elseVars, elseOverlays)
 			if !sameHTMLCtx(c.ctx, c.tagBuf, c.attrBuf, savedCtx, savedTag, savedAttr) {
 				return false
 			}
@@ -642,9 +669,6 @@ func (c *fastCompiler) compileNode(n parse.Node) bool {
 		if node.Pipe == nil || len(node.Pipe.Decl) > 0 {
 			return false
 		}
-		if c.scope != nil && c.scope.overlay != nil {
-			return false
-		}
 		expr, ok := c.compilePipe(node.Pipe)
 		if !ok {
 			return false
@@ -653,9 +677,17 @@ func (c *fastCompiler) compileNode(n parse.Node) bool {
 		savedAttrStart, savedJSEsc := c.attrStart, c.jsEsc
 		jfIdx := c.emit(fastInstr{op: opJumpIfFalse, expr: expr})
 		c.emit(fastInstr{op: opPushDot, expr: expr})
+		savedVars, savedOverlays := c.snapshotLexicalVars()
+		prevScope := c.scope
+		if prevScope != nil && prevScope.overlay != nil {
+			c.scope = &scopeFrame{parent: prevScope, rootOverlay: prevScope.rootOverlay}
+		}
 		if !c.compileList(node.List) {
+			c.scope = prevScope
 			return false
 		}
+		c.scope = prevScope
+		c.restoreLexicalVars(savedVars, savedOverlays)
 		c.emit(fastInstr{op: opPopDot})
 		if node.ElseList != nil {
 			ctxAfter, tagAfter, attrAfter := c.ctx, c.tagBuf, c.attrBuf
@@ -663,9 +695,11 @@ func (c *fastCompiler) compileNode(n parse.Node) bool {
 			c.code[jfIdx].target = len(c.code)
 			c.ctx, c.tagBuf, c.attrBuf = savedCtx, savedTag, savedAttr
 			c.attrStart, c.jsEsc = savedAttrStart, savedJSEsc
+			elseVars, elseOverlays := c.snapshotLexicalVars()
 			if !c.compileList(node.ElseList) {
 				return false
 			}
+			c.restoreLexicalVars(elseVars, elseOverlays)
 			if !sameHTMLCtx(c.ctx, c.tagBuf, c.attrBuf, ctxAfter, tagAfter, attrAfter) {
 				return false
 			}
@@ -686,6 +720,43 @@ func (c *fastCompiler) compileNode(n parse.Node) bool {
 	default:
 		return false
 	}
+}
+
+func (c *fastCompiler) snapshotLexicalVars() (map[string]int, map[string]map[string]*fastExpr) {
+	sv := make(map[string]int, len(c.varSlots))
+	for k, v := range c.varSlots {
+		sv[k] = v
+	}
+	so := make(map[string]map[string]*fastExpr, len(c.varOverlays))
+	for k, v := range c.varOverlays {
+		so[k] = v
+	}
+	return sv, so
+}
+
+func (c *fastCompiler) restoreLexicalVars(sv map[string]int, so map[string]map[string]*fastExpr) {
+	c.varSlots = sv
+	c.varOverlays = so
+}
+
+func (c *fastCompiler) compileInlinedSubTree(subRoot *parse.ListNode, nextScope *scopeFrame) bool {
+	prevScope := c.scope
+	prevSlots := c.varSlots
+	prevOverlays := c.varOverlays
+	prevVirtual := c.virtualVars
+
+	c.scope = nextScope
+	c.varSlots = make(map[string]int)
+	c.varOverlays = make(map[string]map[string]*fastExpr)
+	c.virtualVars = scanVirtualMapKVVars(subRoot)
+
+	ok := c.compileList(subRoot)
+
+	c.virtualVars = prevVirtual
+	c.varOverlays = prevOverlays
+	c.varSlots = prevSlots
+	c.scope = prevScope
+	return ok
 }
 
 func (c *fastCompiler) inlineTemplate(node *parse.TemplateNode) bool {
@@ -710,46 +781,95 @@ func (c *fastCompiler) inlineTemplate(node *parse.TemplateNode) bool {
 		c.depth--
 	}()
 
-	// Optimize {{template "partial" mapKV "k1" v1 "k2" v2}} by overlaying keys
-	// at compile time so zero maps are allocated at render time.
+	// 1. Optimize {{template "partial" $reqData}} where $reqData is a virtualized mapKV binding.
+	if varName, isSingleVar := extractSingleVarPipe(node.Pipe); isSingleVar {
+		if overlay, exists := c.varOverlays[varName]; exists {
+			return c.compileInlinedSubTree(sub.Root, &scopeFrame{
+				parent:      c.scope,
+				overlay:     overlay,
+				rootOverlay: overlay,
+			})
+		}
+	}
+
+	// 2. Optimize {{template "partial" mapKV "k1" v1 ...}} and {{template "partial" (mapKV ...)}}
+	// by evaluating values once into pooled VM var slots with zero map allocation.
 	if overlay, isMapKV := c.tryExtractMapKV(node.Pipe); isMapKV {
-		prevScope := c.scope
-		c.scope = &scopeFrame{parent: prevScope, overlay: overlay}
-		ok = c.compileList(sub.Root)
-		c.scope = prevScope
+		return c.compileInlinedSubTree(sub.Root, &scopeFrame{
+			parent:      c.scope,
+			overlay:     overlay,
+			rootOverlay: overlay,
+		})
+	}
+
+	if node.Pipe == nil {
+		// {{template "partial"}} with nil dot: clear any caller overlay.
+		c.emit(fastInstr{op: opPushDot, expr: &fastExpr{kind: exprNil}})
+		ok = c.compileInlinedSubTree(sub.Root, &scopeFrame{parent: c.scope})
+		c.emit(fastInstr{op: opPopDot})
 		return ok
 	}
 
-	if node.Pipe == nil || isSimpleDotPipe(node.Pipe) {
-		return c.compileList(sub.Root)
+	if isSimpleDotPipe(node.Pipe) {
+		if c.scope != nil && c.scope.overlay != nil {
+			return c.compileInlinedSubTree(sub.Root, &scopeFrame{
+				parent:      c.scope,
+				overlay:     c.scope.overlay,
+				rootOverlay: c.scope.overlay,
+			})
+		}
+		return c.compileInlinedSubTree(sub.Root, c.scope)
 	}
 
 	argExpr, ok := c.compilePipe(node.Pipe)
 	if !ok {
 		return false
 	}
-	prevScope := c.scope
-	c.scope = &scopeFrame{parent: prevScope, dotAlias: argExpr}
 	c.emit(fastInstr{op: opPushDot, expr: argExpr})
-	ok = c.compileList(sub.Root)
+	ok = c.compileInlinedSubTree(sub.Root, &scopeFrame{parent: c.scope, dotAlias: argExpr})
 	c.emit(fastInstr{op: opPopDot})
-	c.scope = prevScope
 	return ok
 }
 
+func unwrapParenPipe(pipe *parse.PipeNode) *parse.PipeNode {
+	cur := pipe
+	for cur != nil && len(cur.Decl) == 0 && len(cur.Cmds) == 1 && len(cur.Cmds[0].Args) == 1 {
+		inner, ok := cur.Cmds[0].Args[0].(*parse.PipeNode)
+		if !ok || len(inner.Decl) > 0 {
+			break
+		}
+		cur = inner
+	}
+	return cur
+}
+
+func extractSingleVarPipe(pipe *parse.PipeNode) (string, bool) {
+	p := unwrapParenPipe(pipe)
+	if p == nil || len(p.Decl) > 0 || len(p.Cmds) != 1 || len(p.Cmds[0].Args) != 1 {
+		return "", false
+	}
+	vn, ok := p.Cmds[0].Args[0].(*parse.VariableNode)
+	if !ok || len(vn.Ident) != 1 || vn.Ident[0] == "$" {
+		return "", false
+	}
+	return vn.Ident[0], true
+}
+
 func isSimpleDotPipe(pipe *parse.PipeNode) bool {
-	if len(pipe.Cmds) != 1 || len(pipe.Cmds[0].Args) != 1 {
+	p := unwrapParenPipe(pipe)
+	if p == nil || len(p.Cmds) != 1 || len(p.Cmds[0].Args) != 1 {
 		return false
 	}
-	_, isDot := pipe.Cmds[0].Args[0].(*parse.DotNode)
+	_, isDot := p.Cmds[0].Args[0].(*parse.DotNode)
 	return isDot
 }
 
-func (c *fastCompiler) tryExtractMapKV(pipe *parse.PipeNode) (map[string]*fastExpr, bool) {
-	if pipe == nil || len(pipe.Cmds) != 1 || len(pipe.Decl) > 0 {
-		return nil, false
-	}
-	args := pipe.Cmds[0].Args
+type mapKVPair struct {
+	key string
+	val parse.Node
+}
+
+func extractMapKVPairsFromArgs(args []parse.Node) ([]mapKVPair, bool) {
 	if len(args) < 3 || (len(args)-1)%2 != 0 {
 		return nil, false
 	}
@@ -757,19 +877,215 @@ func (c *fastCompiler) tryExtractMapKV(pipe *parse.PipeNode) (map[string]*fastEx
 	if !ok || ident.Ident != "mapKV" {
 		return nil, false
 	}
-	overlay := make(map[string]*fastExpr, (len(args)-1)/2)
+	pairs := make([]mapKVPair, 0, (len(args)-1)/2)
 	for i := 1; i < len(args); i += 2 {
 		keyNode, ok := args[i].(*parse.StringNode)
 		if !ok {
 			return nil, false
 		}
-		valExpr, ok := c.compileArg(args[i+1])
+		pairs = append(pairs, mapKVPair{
+			key: keyNode.Text,
+			val: args[i+1],
+		})
+	}
+	return pairs, true
+}
+
+func extractMapKVPairs(pipe *parse.PipeNode) ([]mapKVPair, bool) {
+	p := unwrapParenPipe(pipe)
+	if p == nil || len(p.Decl) > 0 || len(p.Cmds) != 1 {
+		return nil, false
+	}
+	return extractMapKVPairsFromArgs(p.Cmds[0].Args)
+}
+
+func extractMapKVPairsFromDecl(declPipe *parse.PipeNode) ([]mapKVPair, bool) {
+	if declPipe == nil || len(declPipe.Decl) != 1 || declPipe.IsAssign || len(declPipe.Cmds) != 1 {
+		return nil, false
+	}
+	args := declPipe.Cmds[0].Args
+	if len(args) == 1 {
+		if inner, ok := args[0].(*parse.PipeNode); ok {
+			return extractMapKVPairs(inner)
+		}
+	}
+	return extractMapKVPairsFromArgs(args)
+}
+
+func (c *fastCompiler) compileMapKVPairsToSlots(pairs []mapKVPair) (map[string]*fastExpr, bool) {
+	overlay := make(map[string]*fastExpr, len(pairs))
+	for _, pair := range pairs {
+		valExpr, ok := c.compileArg(pair.val)
 		if !ok {
 			return nil, false
 		}
-		overlay[keyNode.Text] = valExpr
+		slot := c.numVars
+		c.numVars++
+		c.emit(fastInstr{op: opSetVar, slot: slot, expr: valExpr})
+		overlay[pair.key] = &fastExpr{kind: exprVar, slot: slot}
 	}
 	return overlay, true
+}
+
+func (c *fastCompiler) tryExtractMapKV(pipe *parse.PipeNode) (map[string]*fastExpr, bool) {
+	pairs, ok := extractMapKVPairs(pipe)
+	if !ok {
+		return nil, false
+	}
+	return c.compileMapKVPairsToSlots(pairs)
+}
+
+// scanVirtualMapKVVars pre-scans a single template tree's AST and returns the
+// set of $var names initialized from static-key mapKV calls that can safely be
+// virtualized into compile-time VM slot overlays with 0 runtime map allocations.
+func scanVirtualMapKVVars(root *parse.ListNode) map[string]bool {
+	if root == nil {
+		return nil
+	}
+	declCount := make(map[string]int)
+	candidates := make(map[string]bool)
+	disqualified := make(map[string]bool)
+	abortAll := false
+
+	var scanList func(l *parse.ListNode)
+	var scanPipe func(p *parse.PipeNode, declAlreadyHandled bool)
+	var scanArg func(n parse.Node)
+
+	recordDecl := func(p *parse.PipeNode) {
+		for _, v := range p.Decl {
+			if len(v.Ident) == 0 {
+				continue
+			}
+			name := v.Ident[0]
+			if p.IsAssign {
+				disqualified[name] = true
+			} else {
+				declCount[name]++
+				if declCount[name] > 1 {
+					disqualified[name] = true
+				}
+			}
+		}
+	}
+
+	scanArg = func(n parse.Node) {
+		if n == nil {
+			return
+		}
+		switch a := n.(type) {
+		case *parse.VariableNode:
+			if len(a.Ident) == 0 {
+				return
+			}
+			// Whole-map access ($v) cannot be virtualized; field access ($v.Key...) can.
+			if len(a.Ident) < 2 {
+				disqualified[a.Ident[0]] = true
+			}
+		case *parse.PipeNode:
+			scanPipe(a, false)
+		}
+	}
+
+	scanPipe = func(p *parse.PipeNode, declAlreadyHandled bool) {
+		if p == nil {
+			return
+		}
+		if !declAlreadyHandled && len(p.Decl) > 0 {
+			recordDecl(p)
+		}
+		for cmdIdx, cmd := range p.Cmds {
+			if cmd == nil || len(cmd.Args) == 0 {
+				continue
+			}
+			isCall := len(cmd.Args) > 1 || cmdIdx > 0
+			if isCall {
+				if vn, ok := cmd.Args[0].(*parse.VariableNode); ok {
+					// Method call on a virtualized mapKV requires at least $v.Key.Method.
+					if len(vn.Ident) < 3 {
+						disqualified[vn.Ident[0]] = true
+					}
+				} else {
+					scanArg(cmd.Args[0])
+				}
+				for i := 1; i < len(cmd.Args); i++ {
+					scanArg(cmd.Args[i])
+				}
+			} else {
+				scanArg(cmd.Args[0])
+			}
+		}
+	}
+
+	scanList = func(l *parse.ListNode) {
+		if l == nil || abortAll {
+			return
+		}
+		for _, rawNode := range l.Nodes {
+			switch node := rawNode.(type) {
+			case *parse.TextNode, *parse.CommentNode:
+			case *parse.ActionNode:
+				if node.Pipe == nil {
+					continue
+				}
+				if len(node.Pipe.Decl) > 0 {
+					recordDecl(node.Pipe)
+					if len(node.Pipe.Decl) == 1 && !node.Pipe.IsAssign {
+						varName := node.Pipe.Decl[0].Ident[0]
+						if varName != "$" {
+							if pairs, ok := extractMapKVPairsFromDecl(node.Pipe); ok {
+								candidates[varName] = true
+								for _, pair := range pairs {
+									scanArg(pair.val)
+								}
+								continue
+							}
+						}
+					}
+					scanPipe(node.Pipe, true)
+					continue
+				}
+				scanPipe(node.Pipe, false)
+			case *parse.IfNode:
+				scanPipe(node.Pipe, false)
+				scanList(node.List)
+				scanList(node.ElseList)
+			case *parse.RangeNode:
+				scanPipe(node.Pipe, false)
+				scanList(node.List)
+				scanList(node.ElseList)
+			case *parse.WithNode:
+				scanPipe(node.Pipe, false)
+				scanList(node.List)
+				scanList(node.ElseList)
+			case *parse.TemplateNode:
+				if node.Pipe != nil {
+					if _, isSingleVar := extractSingleVarPipe(node.Pipe); isSingleVar {
+						// Passing $var directly to {{template "partial" $var}} is allowed.
+						continue
+					}
+					scanPipe(node.Pipe, false)
+				}
+			default:
+				abortAll = true
+				return
+			}
+		}
+	}
+
+	scanList(root)
+	if abortAll || len(candidates) == 0 {
+		return nil
+	}
+	res := make(map[string]bool, len(candidates))
+	for name := range candidates {
+		if declCount[name] == 1 && !disqualified[name] {
+			res[name] = true
+		}
+	}
+	if len(res) == 0 {
+		return nil
+	}
+	return res
 }
 
 // compilePipe compiles single- or multi-stage pipelines (a | b | c).
@@ -834,6 +1150,9 @@ func (c *fastCompiler) compileMethodCmd(cmd *parse.CommandNode, piped *fastExpr)
 		}
 		methodName = head.Ident[len(head.Ident)-1]
 		if len(head.Ident) == 1 {
+			if c.scope != nil && c.scope.overlay != nil {
+				return nil, false
+			}
 			receiver = &fastExpr{kind: exprDot}
 		} else {
 			receiver = c.compileField(nil, head.Ident[:len(head.Ident)-1])
@@ -844,10 +1163,34 @@ func (c *fastCompiler) compileMethodCmd(cmd *parse.CommandNode, piped *fastExpr)
 		}
 		methodName = head.Ident[len(head.Ident)-1]
 		if head.Ident[0] == "$" {
-			if len(head.Ident) == 2 {
+			if c.scope != nil && c.scope.rootOverlay != nil {
+				if len(head.Ident) < 3 {
+					return nil, false
+				}
+				bound, exists := c.scope.rootOverlay[head.Ident[1]]
+				if !exists {
+					receiver = &fastExpr{kind: exprNil}
+				} else if len(head.Ident) == 3 {
+					receiver = bound
+				} else {
+					receiver = c.compileField(bound, head.Ident[2:len(head.Ident)-1])
+				}
+			} else if len(head.Ident) == 2 {
 				receiver = &fastExpr{kind: exprRoot}
 			} else {
 				receiver = c.compileField(&fastExpr{kind: exprRoot}, head.Ident[1:len(head.Ident)-1])
+			}
+		} else if overlay, isVirtual := c.varOverlays[head.Ident[0]]; isVirtual {
+			if len(head.Ident) < 3 {
+				return nil, false
+			}
+			bound, exists := overlay[head.Ident[1]]
+			if !exists {
+				receiver = &fastExpr{kind: exprNil}
+			} else if len(head.Ident) == 3 {
+				receiver = bound
+			} else {
+				receiver = c.compileField(bound, head.Ident[2:len(head.Ident)-1])
 			}
 		} else {
 			slot, ok := c.varSlots[head.Ident[0]]
@@ -1060,6 +1403,9 @@ func (c *fastCompiler) compileCustomFunc(name string, args []*fastExpr) (*fastEx
 func (c *fastCompiler) compileArg(arg parse.Node) (*fastExpr, bool) {
 	switch a := arg.(type) {
 	case *parse.DotNode:
+		if c.scope != nil && c.scope.overlay != nil {
+			return nil, false
+		}
 		return &fastExpr{kind: exprDot}, true
 	case *parse.NilNode:
 		return &fastExpr{kind: exprNil}, true
@@ -1087,10 +1433,36 @@ func (c *fastCompiler) compileArg(arg parse.Node) (*fastExpr, bool) {
 			return nil, false
 		}
 		if a.Ident[0] == "$" {
+			if c.scope != nil && c.scope.rootOverlay != nil {
+				if len(a.Ident) == 1 {
+					return nil, false
+				}
+				bound, exists := c.scope.rootOverlay[a.Ident[1]]
+				if !exists {
+					return &fastExpr{kind: exprNil}, true
+				}
+				if len(a.Ident) == 2 {
+					return bound, true
+				}
+				return c.compileField(bound, a.Ident[2:]), true
+			}
 			if len(a.Ident) == 1 {
 				return &fastExpr{kind: exprRoot}, true
 			}
 			return c.compileField(&fastExpr{kind: exprRoot}, a.Ident[1:]), true
+		}
+		if overlay, isVirtual := c.varOverlays[a.Ident[0]]; isVirtual {
+			if len(a.Ident) < 2 {
+				return nil, false
+			}
+			bound, exists := overlay[a.Ident[1]]
+			if !exists {
+				return &fastExpr{kind: exprNil}, true
+			}
+			if len(a.Ident) == 2 {
+				return bound, true
+			}
+			return c.compileField(bound, a.Ident[2:]), true
 		}
 		slot, ok := c.varSlots[a.Ident[0]]
 		if !ok {
@@ -1112,18 +1484,20 @@ func (c *fastCompiler) compileArg(arg parse.Node) (*fastExpr, bool) {
 
 func (c *fastCompiler) compileField(base *fastExpr, ident []string) *fastExpr {
 	// If inside an inlined mapKV template, rewrite direct .Key access to the
-	// caller expression with zero map allocation.
+	// caller expression with zero map allocation. Missing keys evaluate to nil.
 	if base == nil && c.scope != nil && c.scope.overlay != nil && len(ident) > 0 {
-		if bound, ok := c.scope.overlay[ident[0]]; ok {
-			if len(ident) == 1 {
-				return bound
-			}
-			steps := make([]fastFieldStep, len(ident)-1)
-			for i := 1; i < len(ident); i++ {
-				steps[i-1] = fastFieldStep{name: ident[i]}
-			}
-			return &fastExpr{kind: exprField, base: bound, steps: steps}
+		bound, ok := c.scope.overlay[ident[0]]
+		if !ok {
+			return &fastExpr{kind: exprNil}
 		}
+		if len(ident) == 1 {
+			return bound
+		}
+		steps := make([]fastFieldStep, len(ident)-1)
+		for i := 1; i < len(ident); i++ {
+			steps[i-1] = fastFieldStep{name: ident[i]}
+		}
+		return &fastExpr{kind: exprField, base: bound, steps: steps}
 	}
 	steps := make([]fastFieldStep, len(ident))
 	for i, name := range ident {

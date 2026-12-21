@@ -19,6 +19,24 @@ type ftUser struct {
 	Score    int
 }
 
+func (u ftUser) RoleLabel() string {
+	if u.Admin {
+		return "admin:" + u.Username
+	}
+	return "user:" + u.Username
+}
+
+func (u ftUser) Badge(prefix string) string {
+	return prefix + " " + u.Username
+}
+
+func (u *ftUser) PtrBadge(prefix string) string {
+	if u == nil {
+		return "nil"
+	}
+	return prefix + "*" + u.Username
+}
+
 type ftEmbedVal struct {
 	Embedded string
 }
@@ -145,10 +163,107 @@ func TestFastTemplateParity(t *testing.T) {
 	})
 
 	t.Run("mapKV_inlined_partial", func(t *testing.T) {
-		src := `{{define "nav"}}<nav>{{.User.Username}}|{{if .IsDoc}}DOC{{else}}USER{{end}}|{{.Label}}</nav>{{end}}{{template "nav" mapKV "User" .docUser "IsDoc" .isDoc "Label" "Home"}}`
+		src := `{{define "nav"}}<nav>{{.User.Username}}|{{if .IsDoc}}DOC{{else}}USER{{end}}|{{.Label}}</nav>{{end}}{{template "nav" mapKV "User" .docUser "IsDoc" .isDoc "Label" "Home"}}|{{template "nav" (mapKV "User" .docUser "IsDoc" false "Label" "Paren")}}`
 		assertFastMatchesHTML(t, "mapKV", src, map[string]any{
 			"docUser": ftUser{Username: "dr_kamal"},
 			"isDoc":   true,
+		})
+	})
+
+	t.Run("mapKV_var_virtualized_and_dot_change", func(t *testing.T) {
+		src := `{{define "nav"}}<nav>[{{.Label}}:{{.User.Username}}:{{if .IsDoc}}DOC{{else}}USR{{end}}:{{.LeakTest}}:{{range .Tags}}({{$.Label}}={{.}}){{end}}]</nav>{{end}}` +
+			`{{$reqData := (mapKV "User" .User "PtrUser" .PtrUser "IsDoc" .IsDoc "Label" "TopNav" "Tags" .NavTags)}}` +
+			`{{$plain := mapKV "User" .User "IsDoc" false "Label" "SubNav"}}` +
+			`{{template "nav" $reqData}}|` +
+			`{{template "nav" $plain}}|` +
+			`{{if $reqData.IsDoc}}IS_DOC{{end}}|` +
+			`{{$reqData.User.Username}}|` +
+			`{{$reqData.Missing}}|{{$reqData.Missing.Sub}}|` +
+			`{{$reqData.User.RoleLabel}}|{{$reqData.User.Badge "Dr."}}|{{$reqData.PtrUser.PtrBadge "Prof."}}|` +
+			`{{range .Items}}<item name="{{.Name}}" doc="{{$reqData.User.Username}}">{{template "nav" $reqData}}</item>{{end}}`
+
+		u := ftUser{Username: "kamal", Admin: true}
+		assertFastMatchesHTML(t, "mapKV_var", src, map[string]any{
+			"User":     u,
+			"PtrUser":  &u,
+			"IsDoc":    true,
+			"NavTags":  []string{"a", "b"},
+			"LeakTest": "MUST_NOT_LEAK_INTO_OVERLAY",
+			"Items": []ftItem{
+				{ID: 1, Name: "First"},
+				{ID: 2, Name: "Second"},
+			},
+		})
+	})
+
+	t.Run("mapKV_var_eager_eval_and_dup_keys", func(t *testing.T) {
+		seq := 0
+		prev := functions["testNextSeq"]
+		functions["testNextSeq"] = func() int {
+			seq++
+			return seq
+		}
+		defer func() {
+			if prev == nil {
+				delete(functions, "testNextSeq")
+			} else {
+				functions["testNextSeq"] = prev
+			}
+		}()
+
+		src := `{{define "show"}}{{.N}}:{{.Dup}}{{end}}` +
+			`{{$m := (mapKV "N" (testNextSeq) "Dup" (testNextSeq) "Dup" (testNextSeq))}}` +
+			`{{$m.N}}|{{$m.Dup}}|{{range .Items}}[{{template "show" $m}}]{{end}}`
+
+		std := template.Must(template.New("mapKV_seq").Funcs(functions).Parse(src))
+		ft, ok := compileFastTemplate(std)
+		if !ok {
+			t.Fatal("expected mapKV_seq template to compile to fast bytecode")
+		}
+		data := map[string]any{"Items": []int{1, 2, 3}}
+
+		seq = 0
+		var stdBuf bytes.Buffer
+		if err := std.Execute(&stdBuf, data); err != nil {
+			t.Fatalf("html/template execute failed: %v", err)
+		}
+		seq = 0
+		vm := ft.render(data)
+		got := string(vm.buf)
+		releaseFastVM(vm)
+
+		if got != stdBuf.String() {
+			t.Fatalf("eager eval mismatch\n got: %q\nwant: %q", got, stdBuf.String())
+		}
+	})
+
+	t.Run("mapKV_var_non_virtualized_fallbacks", func(t *testing.T) {
+		u := ftUser{Username: "dr_house", Admin: false}
+
+		// 1. Whole-map passed to json
+		assertFastMatchesHTML(t, "mapKV_json",
+			`{{$reqData := (mapKV "Label" "Nav" "Active" true)}}{{json $reqData}}|{{$reqData.Label}}`,
+			map[string]any{},
+		)
+
+		// 2. Whole-map passed to len
+		assertFastMatchesHTML(t, "mapKV_len",
+			`{{$reqData := (mapKV "A" 1 "B" 2 "C" 3)}}{{len $reqData}}|{{$reqData.B}}`,
+			map[string]any{},
+		)
+
+		// 3. Variable reassigned with = inside an {{if}} branch
+		srcAssign := `{{define "nav"}}<span>{{.Label}}:{{.User.Username}}</span>{{end}}` +
+			`{{$reqData := (mapKV "User" .User "Label" "Guest")}}` +
+			`{{if .IsDoc}}{{$reqData = (mapKV "User" .User "Label" "Doctor")}}{{end}}` +
+			`{{template "nav" $reqData}}|{{$reqData.Label}}`
+		assertFastMatchesHTML(t, "mapKV_assign_true", srcAssign, map[string]any{
+			"User":  u,
+			"IsDoc": true,
+		})
+		assertFastMatchesHTML(t, "mapKV_assign_false", srcAssign, map[string]any{
+			"User":  u,
+			"IsDoc": false,
 		})
 	})
 
@@ -718,5 +833,86 @@ func BenchmarkContextHtml_FastTemplate_Current(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		c.Html("bench_cur.html", benchHTMLData)
+	}
+}
+
+type benchMapKVPage struct {
+	Title       string
+	Request     *http.Request
+	DocUser     *ftUser
+	IsDoc       bool
+	HasAIAccess bool
+	Items       []ftItem
+}
+
+const benchMapKVVarSrc = `{{define "doctonav"}}<nav data-path="{{.Request.URL.Path}}"><span>{{.User.Username}}</span>{{if .IsDoc}}<b>DOC</b>{{end}}{{if .hasAIAccess}}<i>AI</i>{{end}}</nav>{{end}}` +
+	`<!DOCTYPE html><html><body>` +
+	`{{$reqData := (mapKV "Request" .Request "User" .DocUser "IsDoc" .IsDoc "hasAIAccess" .HasAIAccess)}}` +
+	`{{template "doctonav" $reqData}}` +
+	`{{if $reqData.IsDoc}}<h1>Dr. {{$reqData.User.Username}} - {{.Title}}</h1>{{end}}` +
+	`<ul>{{range .Items}}{{if .Show}}<li data-doc="{{$reqData.User.Username}}">{{.Name}} - ${{.Price}}</li>{{end}}{{end}}</ul>` +
+	`</body></html>`
+
+var benchMapKVData = func() *benchMapKVPage {
+	req, _ := http.NewRequest(http.MethodGet, "/dashboard/patients", nil)
+	return &benchMapKVPage{
+		Title:       "Patient Portal",
+		Request:     req,
+		DocUser:     &ftUser{Username: "dr_kamal", Admin: true, Score: 99},
+		IsDoc:       true,
+		HasAIAccess: true,
+		Items:       benchHTMLData.Items,
+	}
+}()
+
+func TestContextHtmlMapKVVarZeroAlloc(t *testing.T) {
+	tmpl := template.Must(template.New("test_mapkv_var_zero.html").Funcs(functions).Parse(benchMapKVVarSrc))
+	ft, ok := compileFastTemplate(tmpl)
+	if !ok {
+		t.Fatal("expected benchMapKVVarSrc to compile to fast bytecode")
+	}
+	cachedFastTemplates.Set("test_mapkv_var_zero.html", ft)
+	defer cachedFastTemplates.Delete("test_mapkv_var_zero.html")
+
+	var stdBuf bytes.Buffer
+	if err := tmpl.Execute(&stdBuf, benchMapKVData); err != nil {
+		t.Fatalf("html/template execute failed: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	cCheck := &Context{ResponseWriter: rec, status: http.StatusOK}
+	cCheck.Html("test_mapkv_var_zero.html", benchMapKVData)
+	if rec.Body.String() != stdBuf.String() {
+		t.Fatalf("output mismatch\n got: %q\nwant: %q", rec.Body.String(), stdBuf.String())
+	}
+
+	zw := &zeroAllocResponseWriter{hdr: make(http.Header, 4)}
+	c := &Context{ResponseWriter: zw, status: http.StatusOK}
+	c.Html("test_mapkv_var_zero.html", benchMapKVData)
+
+	allocs := testing.AllocsPerRun(200, func() {
+		c.Html("test_mapkv_var_zero.html", benchMapKVData)
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs/op for virtualized mapKV variable c.Html, got %v", allocs)
+	}
+}
+
+func BenchmarkContextHtml_MapKV_Var_PtrStruct(b *testing.B) {
+	tmpl := template.Must(template.New("bench_mapkv_var.html").Funcs(functions).Parse(benchMapKVVarSrc))
+	ft, ok := compileFastTemplate(tmpl)
+	if !ok {
+		b.Fatal("expected benchMapKVVarSrc to compile to fast bytecode")
+	}
+	cachedFastTemplates.Set("bench_mapkv_var.html", ft)
+	defer cachedFastTemplates.Delete("bench_mapkv_var.html")
+
+	zw := &zeroAllocResponseWriter{hdr: make(http.Header, 4)}
+	c := &Context{ResponseWriter: zw, status: http.StatusOK}
+	c.Html("bench_mapkv_var.html", benchMapKVData)
+
+	b.ReportAllocs()
+	for b.Loop() {
+		c.Html("bench_mapkv_var.html", benchMapKVData)
 	}
 }

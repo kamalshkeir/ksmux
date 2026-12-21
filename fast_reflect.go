@@ -62,6 +62,7 @@ type fastVal struct {
 	raw    any
 	intVal int64
 	isInt  bool
+	wasPtr bool
 }
 
 func fastIntVal(n int64) fastVal {
@@ -206,7 +207,7 @@ func unpackFastVal(v any) fastVal {
 		}
 		// Unwrap single pointer directly; multi-level pointers fall back via raw.
 		if ft.elem != nil && ft.elem.kind != reflect.Ptr && ft.elem.kind != reflect.Map && ft.elem.kind != reflect.Interface {
-			return fastVal{ft: ft.elem, ptr: ei.word}
+			return fastVal{ft: ft.elem, ptr: ei.word, wasPtr: true}
 		}
 		return fastVal{ft: ft, raw: v}
 	case reflect.Struct, reflect.Array:
@@ -275,6 +276,9 @@ func (fv fastVal) toAny() any {
 	case reflect.Bool:
 		return *(*bool)(fv.ptr)
 	default:
+		if fv.wasPtr {
+			return reflect.NewAt(fv.ft.typ, fv.ptr).Interface()
+		}
 		return reflect.NewAt(fv.ft.typ, fv.ptr).Elem().Interface()
 	}
 }
@@ -399,7 +403,7 @@ func derefFieldPtr(fp unsafe.Pointer, ft *fastType) fastVal {
 			return fastVal{}
 		}
 		if ft.elem != nil && ft.elem.kind != reflect.Ptr && ft.elem.kind != reflect.Map && ft.elem.kind != reflect.Interface {
-			return fastVal{ft: ft.elem, ptr: p}
+			return fastVal{ft: ft.elem, ptr: p, wasPtr: true}
 		}
 		return fastVal{ft: ft, raw: reflect.NewAt(ft.typ, fp).Elem().Interface()}
 	case reflect.Interface:
