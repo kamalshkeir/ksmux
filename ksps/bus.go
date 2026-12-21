@@ -191,6 +191,38 @@ func (ps *Bus) Publish(topic string, data any) {
 	}
 }
 
+// publishFrom checks for active subscribers before boxing Message{Data, From},
+// avoiding heap allocations when publishing on topics with zero listeners
+// (e.g. Korm mutation hooks when no dashboard client is connected).
+func (ps *Bus) publishFrom(topic string, data any, from string) {
+	topicHandle := unique.Make(topic)
+
+	ps.mu.RLock()
+	topicData := ps.topics[topicHandle]
+	wsTopicData := ps.wsSubscribers[topicHandle]
+	ps.mu.RUnlock()
+
+	hasLocal := topicData != nil && topicData.active.Load()
+	hasWS := wsTopicData != nil && wsTopicData.active.Load()
+	if !hasLocal && !hasWS {
+		return
+	}
+
+	wrapped := Message{
+		Data: data,
+		From: from,
+	}
+	if hasLocal {
+		select {
+		case topicData.eventCh <- wrapped:
+		default:
+		}
+	}
+	if hasWS {
+		ps.publishToWebSocket(topic, wrapped, wsTopicData)
+	}
+}
+
 // publishWithAck - Publication avec acknowledgment
 func (ps *Bus) publishWithAck(topic string, data any, timeout time.Duration) *Ack {
 	topicHandle := unique.Make(topic)
@@ -952,9 +984,20 @@ func (ps *Bus) publishToWebSocketWithAck(topic string, data any, ackID string, w
 	}
 	wsTopicData.mu.RUnlock()
 
+	if len(connections) == 0 {
+		return
+	}
+
+	if len(connections) > 1 {
+		bufPtr := kspsBufPool.Get().(*[]byte)
+		raw := msg.MarshalKSMUXTo((*bufPtr)[:0])
+		msg.rawFrame = ws.BuildServerFrame(1, raw)
+		*bufPtr = raw[:0]
+		kspsBufPool.Put(bufPtr)
+	}
+
 	// Envoyer en parallèle via worker pool
 	for _, conn := range connections {
-		conn := conn
 		ps.workers.submit(func() {
 			ps.sendToWebSocket(conn, msg)
 		})

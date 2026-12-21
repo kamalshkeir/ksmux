@@ -3,6 +3,7 @@ package ksmux
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"html/template"
@@ -15,8 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
-	"github.com/kamalshkeir/ksmux/jsonencdec"
 	"github.com/kamalshkeir/ksmux/ws"
 	"github.com/kamalshkeir/kstrct"
 	"github.com/kamalshkeir/lg"
@@ -252,38 +253,90 @@ func (c *Context) QueryParam(name string) string {
 	return c.Request.URL.Query().Get(name)
 }
 
-// Json return json to the client
-func (c *Context) Json(data any) {
-	c.ResponseWriter.Header()["Content-Type"] = jsonContentTypeHeader
+// Json return json to the client with zero-alloc buffer pooling and
+// precomputed Content-Length headers, avoiding interface boxing for slices and
+// value structs via Go 1.27 generic methods.
+func (c *Context) Json[T any](data T) {
+	if ptrPlan, _ := lookupJSONPlan((*T)(nil)); ptrPlan != nil && ptrPlan.elemPlan != nil && ptrPlan.elemPlan.pureReady {
+		c.writePureJSON(ptrPlan.elemPlan, unsafe.Pointer(&data))
+		return
+	}
+	c.jsonAny(any(data))
+}
+
+func (c *Context) writePureJSON(plan *jsonTypePlan, ptr unsafe.Pointer) {
+	jb := acquireJSONBuf()
+	buf, err := encodePurePlan(jb.buf, plan, ptr, 0)
+	if err != nil {
+		jb.buf = buf
+		releaseJSONBuf(jb)
+		c.writeJSONError(err)
+		return
+	}
+	buf = append(buf, '\n')
+	c.writeJSONResponse(buf)
+	jb.buf = buf
+	releaseJSONBuf(jb)
+}
+
+func (c *Context) jsonAny(data any) {
+	jb := acquireJSONBuf()
+	buf, err := appendJSONDepth(jb.buf, data, 0)
+	if err != nil {
+		jb.buf = buf
+		releaseJSONBuf(jb)
+		c.writeJSONError(err)
+		return
+	}
+	buf = append(buf, '\n')
+	c.writeJSONResponse(buf)
+	jb.buf = buf
+	releaseJSONBuf(jb)
+}
+
+// JsonIndent return json indented to the client
+func (c *Context) JsonIndent(data any) {
+	by, err := json.MarshalIndent(data, "", " \t")
+	if lg.CheckError(err) {
+		c.ResponseWriter.Header()["Content-Type"] = jsonContentTypeHeader
+		if c.status == 0 {
+			c.status = http.StatusOK
+		}
+		c.SetStatus(c.status)
+		return
+	}
+	c.writeJSONResponse(by)
+}
+
+func (c *Context) writeJSONResponse(buf []byte) {
+	h := c.ResponseWriter.Header()
+	h["Content-Type"] = jsonContentTypeHeader
+	if len(h["Content-Encoding"]) == 0 {
+		setContentLengthHeader(h, len(buf))
+	}
 	if c.status == 0 {
 		c.status = http.StatusOK
 	}
 	c.SetStatus(c.status)
 
-	err := jsonencdec.DefaultNewEncoder(c.ResponseWriter).Encode(data)
+	_, err := c.ResponseWriter.Write(buf)
 	lg.CheckError(err)
 }
 
-// JsonIndent return json indented to the client
-func (c *Context) JsonIndent(data any) {
-	c.SetHeader("Content-Type", "application/json")
+func (c *Context) writeJSONError(err error) {
+	c.ResponseWriter.Header()["Content-Type"] = jsonContentTypeHeader
 	if c.status == 0 {
-		c.status = 200
+		c.status = http.StatusOK
 	}
 	c.SetStatus(c.status)
-
-	by, err := jsonencdec.DefaultMarshalIndent(data, "", " \t")
-	if !lg.CheckError(err) {
-		_, err = c.ResponseWriter.Write(by)
-		lg.CheckError(err)
-	}
+	lg.CheckError(err)
 }
 
 func (c *Context) writeHTMLResponse(buf []byte) {
 	h := c.ResponseWriter.Header()
 	h["Content-Type"] = htmlContentTypeHeader
-	if h.Get("Content-Encoding") == "" {
-		c.SetHeader("Content-Length", strconv.Itoa(len(buf)))
+	if len(h["Content-Encoding"]) == 0 {
+		setContentLengthHeader(h, len(buf))
 	}
 	if c.status == 0 {
 		c.status = http.StatusOK
@@ -512,42 +565,101 @@ func (c *Context) SetKey(key string, value any) {
 }
 
 func (c *Context) Error(errorMsg any) {
-	if c.status == 0 || c.status == 200 {
-		c.status = 400
+	if c.status == 0 || c.status == http.StatusOK {
+		c.status = http.StatusBadRequest
 	}
-	c.Status(c.status).Json(map[string]any{
-		"error": errorMsg,
-	})
+	jb := acquireJSONBuf()
+	buf := append(jb.buf, `{"error":`...)
+	var err error
+	if s, ok := errorMsg.(string); ok {
+		buf = appendQuotedJSONString(buf, s)
+	} else {
+		buf, err = appendJSONDepth(buf, errorMsg, 1)
+		if err != nil {
+			jb.buf = buf
+			releaseJSONBuf(jb)
+			c.writeJSONError(err)
+			return
+		}
+	}
+	buf = append(buf, '}', '\n')
+	c.writeJSONResponse(buf)
+	jb.buf = buf
+	releaseJSONBuf(jb)
 }
 
 func (c *Context) Success(successMsg any) {
 	if c.status == 0 {
-		c.status = 200
+		c.status = http.StatusOK
 	}
-	c.Status(c.status).Json(map[string]any{
-		"success": successMsg,
-	})
+	jb := acquireJSONBuf()
+	buf := append(jb.buf, `{"success":`...)
+	var err error
+	if s, ok := successMsg.(string); ok {
+		buf = appendQuotedJSONString(buf, s)
+	} else {
+		buf, err = appendJSONDepth(buf, successMsg, 1)
+		if err != nil {
+			jb.buf = buf
+			releaseJSONBuf(jb)
+			c.writeJSONError(err)
+			return
+		}
+	}
+	buf = append(buf, '}', '\n')
+	c.writeJSONResponse(buf)
+	jb.buf = buf
+	releaseJSONBuf(jb)
 }
 
 func (c *Context) Return(kvs ...any) {
 	if c.status == 0 {
-		c.status = 200
+		c.status = http.StatusOK
 	}
-	res := map[string]any{}
-	for i, v := range kvs {
-		if i%2 == 0 {
-			if vv, ok := v.(string); !ok {
-				lg.ErrorC("expected key to be string in c.Return kv pairs")
-				return
-			} else {
-				if i+1 < len(kvs) {
-					value := kvs[i+1]
-					res[vv] = value
-				}
-			}
+	for i := 0; i < len(kvs); i += 2 {
+		if _, ok := kvs[i].(string); !ok {
+			lg.ErrorC("expected key to be string in c.Return kv pairs")
+			return
 		}
 	}
-	c.Status(c.status).Json(res)
+
+	pairs := len(kvs) / 2
+	jb := acquireJSONBuf()
+	buf := append(jb.buf, '{')
+	wrote := false
+	for p := 0; p < pairs; p++ {
+		key := kvs[2*p].(string)
+		// Last occurrence of duplicate keys wins, matching map[string]any overwrite semantics.
+		overwritten := false
+		for q := p + 1; q < pairs; q++ {
+			if kvs[2*q].(string) == key {
+				overwritten = true
+				break
+			}
+		}
+		if overwritten {
+			continue
+		}
+		if wrote {
+			buf = append(buf, ',')
+		}
+		wrote = true
+		buf = append(buf, '"')
+		buf = appendEscapedJSONBody(buf, key)
+		buf = append(buf, '"', ':')
+		var err error
+		buf, err = appendJSONDepth(buf, kvs[2*p+1], 1)
+		if err != nil {
+			jb.buf = buf
+			releaseJSONBuf(jb)
+			c.writeJSONError(err)
+			return
+		}
+	}
+	buf = append(buf, '}', '\n')
+	c.writeJSONResponse(buf)
+	jb.buf = buf
+	releaseJSONBuf(jb)
 }
 
 func (c *Context) Flush() bool {
@@ -568,7 +680,7 @@ func (c *Context) BodyJson() map[string]any {
 	}
 
 	d := map[string]any{}
-	if err := jsonencdec.DefaultUnmarshal(body, &d); err != nil {
+	if err := json.Unmarshal(body, &d); err != nil {
 		lg.Error("error unmarshaling body", "err", err)
 		return nil
 	}
@@ -594,7 +706,7 @@ func (c *Context) BindBody(strctPointer any, isXML ...bool) error {
 			return err
 		}
 	} else {
-		if err := jsonencdec.DefaultUnmarshal(body, &d); err != nil {
+		if err := json.Unmarshal(body, &d); err != nil {
 			return err
 		}
 	}

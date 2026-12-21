@@ -7,8 +7,6 @@ import (
 	"net/http"
 	"sync"
 	"time"
-
-	"github.com/kamalshkeir/ksmux/jsonencdec"
 )
 
 // ExportType defines the type of trace exporter
@@ -317,7 +315,7 @@ func (s *Span) export() error {
 		return nil
 	}
 
-	jsonData, err := jsonencdec.DefaultMarshal(payload)
+	jsonData, err := MarshalJSON(payload)
 	if err != nil {
 		return err
 	}

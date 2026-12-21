@@ -84,12 +84,9 @@ func (sb *ServerBus) Unsubscribe(topic string) {
 	sb.Bus.Unsubscribe(topic)
 }
 
-// Publish - Publication unifiée (délègue au bus)
+// Publish - Publication unifiée (délègue au bus sans allouer Message si 0 abonné)
 func (sb *ServerBus) Publish(topic string, data any) {
-	sb.Bus.Publish(topic, Message{
-		Data: data,
-		From: sb.ID,
-	})
+	sb.Bus.publishFrom(topic, data, sb.ID)
 }
 
 // PublishToID - Publication directe ultra-rapide via le registre du bus
@@ -341,8 +338,9 @@ func (sb *ServerBus) handlerBusWs() ksmux.Handler {
 			}
 		}()
 
+		var m WsMessage
 		for {
-			var m WsMessage
+			m = WsMessage{}
 			err := conn.ReadJSON(&m)
 			if err != nil {
 				lg.DebugC("WebSocket read error:", "error", err.Error())
@@ -702,7 +700,7 @@ func (sb *ServerBus) sendResponse(conn *ws.Conn, clientID string, data WsMessage
 
 	if clientID == "" {
 		// clientID vide = client non enregistré, on tente un envoi direct risqué ou on drop
-		_ = conn.WriteJSON(data)
+		_ = writeWsMessageDirect(conn, &data)
 		return
 	}
 
@@ -714,7 +712,7 @@ func (sb *ServerBus) sendResponse(conn *ws.Conn, clientID string, data WsMessage
 		sb.Bus.sendToWebSocket(wsConn, data)
 	} else {
 		// Fallback si pas encore dans le registre du bus
-		_ = conn.WriteJSON(data)
+		_ = writeWsMessageDirect(conn, &data)
 	}
 }
 

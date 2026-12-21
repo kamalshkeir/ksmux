@@ -221,12 +221,18 @@ func (u *Upgrader) Upgrade(w http.ResponseWriter, r *http.Request, responseHeade
 		c.newDecompressionReader = decompressNoContextTakeover
 	}
 
-	// Use larger of hijacked buffer and connection write buffer for header.
+	// Use larger of hijacked buffer and connection write buffer for header,
+	// falling back to a stack scratch buffer when writeBuf is lazily nil.
+	var stackHdr [256]byte
 	p := buf
 	if len(c.writeBuf) > len(p) {
 		p = c.writeBuf
 	}
-	p = p[:0]
+	if len(p) == 0 {
+		p = stackHdr[:0]
+	} else {
+		p = p[:0]
+	}
 
 	p = append(p, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "...)
 	p = append(p, computeAcceptKey(challengeKey)...)

@@ -1,6 +1,7 @@
 package ksmux
 
 import (
+	"encoding/json"
 	"fmt"
 	"html/template"
 	"net/http"
@@ -12,8 +13,6 @@ import (
 	"text/template/parse"
 	"time"
 	"unsafe"
-
-	"github.com/kamalshkeir/ksmux/jsonencdec"
 )
 
 const (
@@ -1718,7 +1717,7 @@ func evalExpr(e *fastExpr, root, dot fastVal, vm *fastVMState) fastVal {
 		return v
 	case exprJSON:
 		v := evalExpr(e.args[0], root, dot, vm).toAny()
-		d, err := jsonencdec.DefaultMarshalIndent(v, "", "\t")
+		d, err := json.MarshalIndent(v, "", "\t")
 		if err != nil {
 			return unpackFastVal("cannot marshal data")
 		}

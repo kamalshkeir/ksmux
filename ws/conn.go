@@ -7,6 +7,7 @@ package ws
 import (
 	"bufio"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
 	"math/rand"
@@ -18,7 +19,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/kamalshkeir/ksmux/jsonencdec"
 	"github.com/kamalshkeir/lg"
 )
 
@@ -183,16 +183,16 @@ var (
 	errWriteClosed         = errors.New("websocket: write closed")
 	errInvalidControlFrame = errors.New("websocket: invalid control frame")
 
-	// Worker pools for read and write operations
-	writePool     *WorkerPool
-	readPool      *WorkerPool
-	poolsInitOnce sync.Once
-	poolsMutex    sync.RWMutex
+	// Worker pools for read and write operations (lazily initialized on demand)
+	writePool  *WorkerPool
+	readPool   *WorkerPool
+	poolsMutex sync.RWMutex
 
-	// Buffer pool for read operations - increased size and preallocated
+	// Buffer pool for read operations (pointer to slice avoids 24B convTslice alloc)
 	bufferPool = sync.Pool{
 		New: func() interface{} {
-			return make([]byte, 32*1024) // 32KB buffer - smaller but more efficient
+			b := make([]byte, 32*1024)
+			return &b
 		},
 	}
 
@@ -200,23 +200,26 @@ var (
 	// Uses pointer to slice for proper pooling
 	framePool = sync.Pool{
 		New: func() interface{} {
-			b := make([]byte, 0, 4096) // 4KB capacity covers most messages
+			b := make([]byte, 0, 4096) // 4KB initial capacity, grows up to 16KB
 			return &b
 		},
 	}
 )
 
-func init() {
-	poolsInitOnce.Do(func() {
-		poolsMutex.Lock()
-		defer poolsMutex.Unlock()
-
-		// Initialize write pool with CPU cores workers and larger queue
+func getWritePool() *WorkerPool {
+	poolsMutex.RLock()
+	wp := writePool
+	poolsMutex.RUnlock()
+	if wp != nil {
+		return wp
+	}
+	poolsMutex.Lock()
+	if writePool == nil {
 		writePool = NewWorkerPool(runtime.NumCPU(), 10000)
-
-		// Initialize read pool with CPU cores workers
-		readPool = NewWorkerPool(runtime.NumCPU(), 5000)
-	})
+	}
+	wp = writePool
+	poolsMutex.Unlock()
+	return wp
 }
 
 // CleanupPools stops all worker pools - should be called during application shutdown
@@ -268,16 +271,18 @@ func (c *Conn) WriteMessageDirect(messageType int, data []byte) error {
 
 	totalSize := headerSize + length
 
-	// Use pooled buffer for small to medium messages
+	const maxPooledFrameSize = 16384
+
+	// Use pooled buffer for small to medium messages (up to 16KB)
 	var frame []byte
 	var bufPtr *[]byte
-	if totalSize <= 4096 {
+	if totalSize <= maxPooledFrameSize {
 		bufPtr = framePool.Get().(*[]byte)
 		if cap(*bufPtr) >= totalSize {
 			frame = (*bufPtr)[:totalSize]
 		} else {
-			// Rare: buffer too small, allocate
 			frame = make([]byte, totalSize)
+			*bufPtr = frame
 		}
 	} else {
 		// Large message: allocate directly
@@ -336,22 +341,36 @@ func BuildServerFrame(messageType int, data []byte) []byte {
 	} else if length > 125 {
 		headerSize = 4
 	}
-	frame := make([]byte, headerSize+length)
-	frame[0] = byte(messageType) | finalBit
-	pos := 2
+	return AppendServerFrame(make([]byte, 0, headerSize+length), messageType, data)
+}
+
+// AppendServerFrame appends an unmasked RFC 6455 server frame (header + payload)
+// directly onto dst, allowing zero-alloc coalescing of multiple WebSocket frames
+// into a single socket write syscall.
+func AppendServerFrame(dst []byte, messageType int, data []byte) []byte {
+	length := len(data)
 	if length >= 65536 {
-		frame[1] = 127
-		binary.BigEndian.PutUint64(frame[2:], uint64(length))
-		pos = 10
+		var hdr [10]byte
+		hdr[0] = byte(messageType) | finalBit
+		hdr[1] = 127
+		binary.BigEndian.PutUint64(hdr[2:], uint64(length))
+		dst = append(dst, hdr[:]...)
 	} else if length > 125 {
-		frame[1] = 126
-		binary.BigEndian.PutUint16(frame[2:], uint16(length))
-		pos = 4
+		var hdr [4]byte
+		hdr[0] = byte(messageType) | finalBit
+		hdr[1] = 126
+		binary.BigEndian.PutUint16(hdr[2:], uint16(length))
+		dst = append(dst, hdr[:]...)
 	} else {
-		frame[1] = byte(length)
+		dst = append(dst, byte(messageType)|finalBit, byte(length))
 	}
-	copy(frame[pos:], data)
-	return frame
+	return append(dst, data...)
+}
+
+// IsServer reports whether the connection is the server side of a WebSocket
+// (unmasked outbound frames).
+func (c *Conn) IsServer() bool {
+	return c.isServer
 }
 
 // WriteRawFrame writes a pre-framed WebSocket wire payload directly to the socket.
@@ -498,10 +517,8 @@ func newConn(conn net.Conn, isServer bool, readBufferSize, writeBufferSize int, 
 	}
 	writeBufferSize += maxFrameHeaderSize
 
-	if writeBuf == nil && writeBufferPool == nil {
-		writeBuf = make([]byte, writeBufferSize)
-	}
-
+	// Note: writeBuf is allocated lazily in NextWriter (ensureWriteBuf) so
+	// connections using WriteMessageDirect / WriteRawFrame save 4KB per client.
 	c := &Conn{
 		isServer:       isServer,
 		br:             br,
@@ -602,8 +619,8 @@ func (c *Conn) writeMessageWithPool(messageType int, data []byte) error {
 	done := make(chan error, 1)
 	task := NewWriteTask([][]byte{frame}, time.Now().Add(writeWait), done, c)
 
-	// Try submitting to worker pool
-	if !writePool.Submit(task) {
+	// Try submitting to lazily initialized worker pool
+	if !getWritePool().Submit(task) {
 		return errWriteTimeout
 	}
 
@@ -616,55 +633,91 @@ func (c *Conn) writeMessageWithPool(messageType int, data []byte) error {
 	}
 }
 
-// ReadMessage reads a message using the worker pool
+// ReadMessage reads a complete WebSocket message across any number of TCP
+// segments or continuation frames using a pooled 32KB scratch buffer.
 func (c *Conn) readMessageWithPool() (messageType int, p []byte, err error) {
-	// Fast path - direct read
 	var r io.Reader
 	messageType, r, err = c.NextReader()
 	if err != nil {
 		return messageType, nil, err
 	}
 
-	// Get buffer from pool
-	buf := bufferPool.Get().([]byte)
-	defer bufferPool.Put(buf)
+	bufPtr := bufferPool.Get().(*[]byte)
+	buf := *bufPtr
 
-	// Try direct read first
-	n, err := r.Read(buf)
-	if err == nil || err == io.EOF {
-		// Most messages will fit in the buffer
-		p = make([]byte, n)
-		copy(p, buf[:n])
-		return messageType, p, nil
+	total := 0
+	for total < len(buf) {
+		n, readErr := r.Read(buf[total:])
+		total += n
+		if readErr != nil {
+			if readErr == io.EOF {
+				out := make([]byte, total)
+				copy(out, buf[:total])
+				bufferPool.Put(bufPtr)
+				return messageType, out, nil
+			}
+			bufferPool.Put(bufPtr)
+			return messageType, nil, readErr
+		}
 	}
 
-	// Message is larger or there was an error, use worker pool
-	done := make(chan readResult, 1)
-	task := NewReadTask(c, done)
+	// Message exceeds 32KB: spill what we read so far and drain until io.EOF.
+	out := make([]byte, total, total*2)
+	copy(out, buf[:total])
+	bufferPool.Put(bufPtr)
 
-	// Try submitting to worker pool
-	if !readPool.Submit(task) {
-		return 0, nil, errors.New("read pool full")
-	}
-
-	// Wait for result with timeout
-	deadline := time.Now().Add(5 * time.Second) // Default 5 second timeout
-	if !c.readDeadline.IsZero() {
-		deadline = c.readDeadline
-	}
-
-	select {
-	case result := <-done:
-		return result.messageType, result.data, result.err
-	case <-time.After(time.Until(deadline)):
-		return 0, nil, errors.New("read timeout")
+	for {
+		if len(out) == cap(out) {
+			next := make([]byte, len(out), cap(out)*2)
+			copy(next, out)
+			out = next
+		}
+		n, readErr := r.Read(out[len(out):cap(out)])
+		out = out[:len(out)+n]
+		if readErr != nil {
+			if readErr == io.EOF {
+				return messageType, out, nil
+			}
+			return messageType, nil, readErr
+		}
 	}
 }
 
 // WriteJSONBatch writes multiple JSON messages in a single batch operation
 func (c *Conn) WriteJSONBatch(messages []interface{}) error {
+	if len(messages) == 0 {
+		return nil
+	}
+	fnPtr := fastJSONAppend.Load()
+	bp := wsJSONBufPool.Get().(*[]byte)
+	defer func() {
+		if cap(*bp) <= maxWSJSONBufCap {
+			*bp = (*bp)[:0]
+			wsJSONBufPool.Put(bp)
+		}
+	}()
+
 	for _, v := range messages {
-		data, err := jsonencdec.DefaultMarshal(v)
+		if m, ok := v.(ksmuxFastAppender); ok {
+			buf := m.MarshalKSMUXTo((*bp)[:0])
+			*bp = buf
+			if err := c.WriteMessage(TextMessage, buf); err != nil {
+				return err
+			}
+			continue
+		}
+		if fnPtr != nil {
+			buf, err := (*fnPtr)((*bp)[:0], v)
+			if err != nil {
+				return err
+			}
+			*bp = buf
+			if err := c.WriteMessage(TextMessage, buf); err != nil {
+				return err
+			}
+			continue
+		}
+		data, err := json.Marshal(v)
 		if err != nil {
 			return err
 		}
@@ -871,10 +924,24 @@ func (c *Conn) WriteControl(messageType int, data []byte, deadline time.Time) er
 //
 // All message types (TextMessage, BinaryMessage, CloseMessage, PingMessage and
 // PongMessage) are supported.
+func (c *Conn) ensureWriteBuf() {
+	if len(c.writeBuf) >= maxFrameHeaderSize+1 {
+		return
+	}
+	if c.bufferPool != nil {
+		if wpd, ok := c.bufferPool.Get().(writePoolData); ok && len(wpd.buf) >= maxFrameHeaderSize+1 {
+			c.writeBuf = wpd.buf
+			return
+		}
+	}
+	c.writeBuf = make([]byte, c.writeBufSize)
+}
+
 func (c *Conn) NextWriter(messageType int) (io.WriteCloser, error) {
 	if !isControl(messageType) && !isData(messageType) {
 		return nil, errBadWriteOpCode
 	}
+	c.ensureWriteBuf()
 
 	writer := &messageWriter{
 		c:         c,

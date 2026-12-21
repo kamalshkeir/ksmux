@@ -1,14 +1,13 @@
 package ksmux
 
 import (
+	"encoding/json"
 	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"testing"
-
-	"github.com/kamalshkeir/ksmux/jsonencdec"
 )
 
 func TestKsmux(t *testing.T) {
@@ -153,7 +152,7 @@ func TestKsmux(t *testing.T) {
 
 			if tt.wantIsJSON {
 				var got map[string]string
-				if err := jsonencdec.DefaultUnmarshal(body, &got); err != nil {
+				if err := json.Unmarshal(body, &got); err != nil {
 					t.Fatalf("Failed to parse JSON response: %v", err)
 				}
 				if !maps.Equal(got, tt.wantJSON) {

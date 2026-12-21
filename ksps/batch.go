@@ -289,45 +289,122 @@ func (bw *BatchWriter) collectBatch(batch []*WsMessage) []*WsMessage {
 	return batch
 }
 
-// sendBatch sends all messages in the batch to the WebSocket
-// Uses zero-copy serialization with pooled buffer for maximum performance
+// sendBatch sends all messages in the batch to the WebSocket.
+// When multiple messages are queued on a server connection, it coalesces their
+// RFC 6455 frames into a single pooled write buffer (1 mutex lock + 1 write syscall).
 func (bw *BatchWriter) sendBatch(batch []*WsMessage) {
 	if len(batch) == 0 || bw.conn == nil {
 		return
 	}
 
-	// Get a pooled buffer for zero-copy serialization
+	// Single-message fast path: avoid extra coalescing copy.
+	if len(batch) == 1 {
+		msg := batch[0]
+		var err error
+		if msg.rawFrame != nil {
+			err = bw.conn.WriteRawFrame(msg.rawFrame)
+		} else {
+			bufPtr := kspsBufPool.Get().(*[]byte)
+			buf := msg.MarshalKSMUXTo((*bufPtr)[:0])
+			err = bw.conn.WriteMessageDirect(ws.TextMessage, buf)
+			if cap(buf) <= maxKSPSBufCap {
+				*bufPtr = buf[:0]
+				kspsBufPool.Put(bufPtr)
+			}
+		}
+		ReleaseWsMessage(msg)
+		if err == nil {
+			bw.sent.Add(1)
+		}
+		return
+	}
+
 	bufPtr := kspsBufPool.Get().(*[]byte)
 	buf := (*bufPtr)[:0]
 
-	// Send each message using pre-framed broadcast payload when available,
-	// falling back to zero-copy serialization into the pooled buffer.
+	// Multi-message server burst path: coalesce all frames into one socket write.
+	if bw.conn.IsServer() {
+		wirePtr := kspsBufPool.Get().(*[]byte)
+		wire := (*wirePtr)[:0]
+		var pending uint64
+
+		const coalesceFlushThreshold = 32 << 10
+
+		for i, msg := range batch {
+			if msg.rawFrame != nil {
+				wire = append(wire, msg.rawFrame...)
+			} else {
+				buf = msg.MarshalKSMUXTo(buf[:0])
+				wire = ws.AppendServerFrame(wire, ws.TextMessage, buf)
+			}
+			pending++
+			ReleaseWsMessage(msg)
+
+			if len(wire) >= coalesceFlushThreshold {
+				if err := bw.conn.WriteRawFrame(wire); err != nil {
+					for _, rem := range batch[i+1:] {
+						ReleaseWsMessage(rem)
+					}
+					if cap(buf) <= maxKSPSBufCap {
+						*bufPtr = buf[:0]
+						kspsBufPool.Put(bufPtr)
+					}
+					if cap(wire) <= maxKSPSBufCap {
+						*wirePtr = wire[:0]
+						kspsBufPool.Put(wirePtr)
+					}
+					return
+				}
+				bw.sent.Add(pending)
+				pending = 0
+				wire = wire[:0]
+			}
+		}
+
+		if len(wire) > 0 {
+			if err := bw.conn.WriteRawFrame(wire); err == nil {
+				bw.sent.Add(pending)
+			}
+		}
+
+		if cap(buf) <= maxKSPSBufCap {
+			*bufPtr = buf[:0]
+			kspsBufPool.Put(bufPtr)
+		}
+		if cap(wire) <= maxKSPSBufCap {
+			*wirePtr = wire[:0]
+			kspsBufPool.Put(wirePtr)
+		}
+		return
+	}
+
+	// Client-side fallback (masked frames).
 	for i, msg := range batch {
 		var err error
 		if msg.rawFrame != nil {
 			err = bw.conn.WriteRawFrame(msg.rawFrame)
 		} else {
 			buf = msg.MarshalKSMUXTo(buf[:0])
-			err = bw.conn.WriteMessageDirect(1, buf) // 1 = TextMessage
+			err = bw.conn.WriteMessageDirect(ws.TextMessage, buf)
 		}
 		if err != nil {
-			*bufPtr = buf[:0]
-			kspsBufPool.Put(bufPtr)
-			// Only release messages from i onward to avoid double-releasing 0..i-1.
+			if cap(buf) <= maxKSPSBufCap {
+				*bufPtr = buf[:0]
+				kspsBufPool.Put(bufPtr)
+			}
 			for _, m := range batch[i:] {
 				ReleaseWsMessage(m)
 			}
 			return
 		}
 		bw.sent.Add(1)
-
-		// Release the pooled message back to pool
 		ReleaseWsMessage(msg)
 	}
 
-	// Return buffer to pool
-	*bufPtr = buf[:0]
-	kspsBufPool.Put(bufPtr)
+	if cap(buf) <= maxKSPSBufCap {
+		*bufPtr = buf[:0]
+		kspsBufPool.Put(bufPtr)
+	}
 }
 
 // drainAndSend drains remaining messages and sends them

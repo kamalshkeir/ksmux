@@ -17,12 +17,17 @@ import (
 )
 
 type discardNetConn struct {
-	written atomic.Int64
-	closed  atomic.Bool
+	written    atomic.Int64
+	writeCalls atomic.Int64
+	closed     atomic.Bool
 }
 
-func (d *discardNetConn) Read(p []byte) (int, error)         { return 0, net.ErrClosed }
-func (d *discardNetConn) Write(p []byte) (int, error)        { d.written.Add(int64(len(p))); return len(p), nil }
+func (d *discardNetConn) Read(p []byte) (int, error) { return 0, net.ErrClosed }
+func (d *discardNetConn) Write(p []byte) (int, error) {
+	d.writeCalls.Add(1)
+	d.written.Add(int64(len(p)))
+	return len(p), nil
+}
 func (d *discardNetConn) Close() error                       { d.closed.Store(true); return nil }
 func (d *discardNetConn) LocalAddr() net.Addr                { return dummyAddr{} }
 func (d *discardNetConn) RemoteAddr() net.Addr               { return dummyAddr{} }
@@ -179,8 +184,7 @@ func benchmarkKSPSBroadcast(b *testing.B, numConns int) {
 	payload := map[string]any{"event": "tick", "symbol": "BTCUSD", "price": 98765.43, "vol": 12.5}
 
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		bus.publishToWebSocket("bench", payload, td)
 	}
 	b.StopTimer()

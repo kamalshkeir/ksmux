@@ -5,6 +5,7 @@ import (
 	"html/template"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -619,4 +620,103 @@ func TestFastTemplateConcurrentRace(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+type benchHTMLPage struct {
+	Title string
+	Items []ftItem
+}
+
+var benchHTMLData = &benchHTMLPage{
+	Title: "KSMUX Zero-Alloc Dashboard",
+	Items: []ftItem{
+		{ID: 1, Name: "Alpha Service", Price: 120, Show: true},
+		{ID: 2, Name: "Beta Gateway", Price: 250, Show: true},
+		{ID: 3, Name: "Gamma Proxy", Price: 89, Show: true},
+		{ID: 4, Name: "Delta Storage", Price: 410, Show: true},
+	},
+}
+
+const benchHTMLSrc = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>{{.Title}}</title></head><body><h1>{{.Title}}</h1><ul>{{range .Items}}{{if .Show}}<li data-id="{{.ID}}">{{.Name}} - ${{.Price}}</li>{{end}}{{end}}</ul></body></html>`
+
+// BenchmarkContextHtml_StdlibHtmlTemplate measures standard html/template + previous writeHTMLResponse headers.
+func BenchmarkContextHtml_StdlibHtmlTemplate(b *testing.B) {
+	tmpl := template.Must(template.New("bench_std.html").Funcs(functions).Parse(benchHTMLSrc))
+	zw := &zeroAllocResponseWriter{hdr: make(http.Header, 4)}
+	c := &Context{ResponseWriter: zw, status: http.StatusOK}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		buff := htmlBufPool.Get().(*bytes.Buffer)
+		buff.Reset()
+		_ = tmpl.Execute(buff, benchHTMLData)
+		buf := buff.Bytes()
+
+		h := c.ResponseWriter.Header()
+		h["Content-Type"] = htmlContentTypeHeader
+		if h.Get("Content-Encoding") == "" {
+			c.SetHeader("Content-Length", strconv.Itoa(len(buf)))
+		}
+		c.SetStatus(http.StatusOK)
+		_, _ = c.ResponseWriter.Write(buf)
+
+		buff.Reset()
+		htmlBufPool.Put(buff)
+	}
+}
+
+// BenchmarkContextHtml_FastTemplate_OldWriteHTML simulates fast_template with the previous writeHTMLResponse
+// (h.Get("Content-Encoding") + c.SetHeader("Content-Length", strconv.Itoa(len(buf)))).
+func BenchmarkContextHtml_FastTemplate_OldWriteHTML(b *testing.B) {
+	tmpl := template.Must(template.New("bench_old.html").Funcs(functions).Parse(benchHTMLSrc))
+	ft, ok := compileFastTemplate(tmpl)
+	if !ok {
+		b.Fatal("expected template to compile")
+	}
+	cachedFastTemplates.Set("bench_old.html", ft)
+	defer cachedFastTemplates.Delete("bench_old.html")
+
+	zw := &zeroAllocResponseWriter{hdr: make(http.Header, 4)}
+	c := &Context{ResponseWriter: zw, status: http.StatusOK}
+
+	// Warm pool
+	vm0 := ft.render(benchHTMLData)
+	releaseFastVM(vm0)
+
+	b.ReportAllocs()
+	for b.Loop() {
+		ftCached, _ := cachedFastTemplates.Get("bench_old.html")
+		vm := ftCached.render(benchHTMLData)
+		buf := vm.buf
+
+		h := c.ResponseWriter.Header()
+		h["Content-Type"] = htmlContentTypeHeader
+		if h.Get("Content-Encoding") == "" {
+			c.SetHeader("Content-Length", strconv.Itoa(len(buf)))
+		}
+		c.SetStatus(http.StatusOK)
+		_, _ = c.ResponseWriter.Write(buf)
+
+		releaseFastVM(vm)
+	}
+}
+
+// BenchmarkContextHtml_FastTemplate_Current measures the real c.Html(...) path after the zero-alloc Content-Length optimization.
+func BenchmarkContextHtml_FastTemplate_Current(b *testing.B) {
+	tmpl := template.Must(template.New("bench_cur.html").Funcs(functions).Parse(benchHTMLSrc))
+	ft, ok := compileFastTemplate(tmpl)
+	if !ok {
+		b.Fatal("expected template to compile")
+	}
+	cachedFastTemplates.Set("bench_cur.html", ft)
+	defer cachedFastTemplates.Delete("bench_cur.html")
+
+	zw := &zeroAllocResponseWriter{hdr: make(http.Header, 4)}
+	c := &Context{ResponseWriter: zw, status: http.StatusOK}
+	c.Html("bench_cur.html", benchHTMLData)
+
+	b.ReportAllocs()
+	for b.Loop() {
+		c.Html("bench_cur.html", benchHTMLData)
+	}
 }

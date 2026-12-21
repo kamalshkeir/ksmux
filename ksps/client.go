@@ -144,6 +144,7 @@ func (client *Client) connect(opts ClientOptions) error {
 // messageHandler - Gère les messages entrants
 func (client *Client) messageHandler(stopCh chan struct{}) {
 	defer close(stopCh) // Arrête le sender si le handler meurt
+	var m WsMessage
 	for {
 		select {
 		case <-client.Done:
@@ -164,7 +165,7 @@ func (client *Client) messageHandler(stopCh chan struct{}) {
 				return
 			}
 
-			var m WsMessage
+			m = WsMessage{}
 			err := conn.ReadJSON(&m)
 			if err != nil {
 				lg.DebugC("WebSocket read error:", "error", err.Error())
@@ -210,7 +211,7 @@ func (client *Client) messageSender(stopCh chan struct{}) {
 				continue
 			}
 
-			if err := conn.WriteJSON(msg); err != nil {
+			if err := writeWsMessageDirect(conn, &msg); err != nil {
 				lg.DebugC("WebSocket write error:", "error", err.Error())
 				client.connected.Store(false)
 				return

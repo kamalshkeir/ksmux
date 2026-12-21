@@ -15,18 +15,7 @@ package ksps
 // 	"github.com/centrifugal/centrifuge"
 // 	centrifugego "github.com/centrifugal/centrifuge-go"
 // 	"github.com/kamalshkeir/ksmux"
-// 	"github.com/kamalshkeir/ksmux/jsonencdec"
 // )
-
-// func init() {
-// 	jsonencdec.SetDefaultJsonLib(jsonencdec.JsonLib{
-// 		Marshal:       json.Marshal,
-// 		Unmarshal:     json.Unmarshal,
-// 		MarshalIndent: json.MarshalIndent,
-// 		NewDecoder:    func(r io.Reader) jsonencdec.Decoder { return json.NewDecoder(r) },
-// 		NewEncoder:    func(w io.Writer) jsonencdec.Encoder { return json.NewEncoder(w) },
-// 	})
-// }
 
 // // Centrifuge setup
 // func setupCentrifuge(addr string) (*centrifuge.Node, *http.Server) {
