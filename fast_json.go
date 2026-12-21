@@ -25,7 +25,7 @@ import (
 const (
 	maxJSONBufCap             = 64 << 10
 	maxJSONDepth              = 1000
-	precomputedContentLengths = 16384
+	precomputedContentLengths = 65536
 )
 
 type jsonBuffer struct {
@@ -400,9 +400,9 @@ type fastJSONAppender interface {
 }
 
 func init() {
-	// Pack all decimal representations 0..16383 into a single contiguous
-	// pointer-free byte slab + one string header backing array (2 heap blocks
-	// total instead of 16k separate string allocations).
+	// Pack all decimal representations 0..precomputedContentLengths-1 into a single
+	// contiguous pointer-free byte slab + one string header backing array (2 heap
+	// blocks total instead of 64k separate string allocations).
 	digits := make([]byte, 0, precomputedContentLengths*5)
 	for i := 0; i < precomputedContentLengths; i++ {
 		digits = strconv.AppendInt(digits, int64(i), 10)
@@ -413,6 +413,8 @@ func init() {
 	for i := 0; i < precomputedContentLengths; i++ {
 		w := 1
 		switch {
+		case i >= 100000:
+			w = 6
 		case i >= 10000:
 			w = 5
 		case i >= 1000:

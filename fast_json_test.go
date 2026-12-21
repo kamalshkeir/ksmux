@@ -656,22 +656,22 @@ func TestContextJsonZeroAllocations(t *testing.T) {
 		t.Fatalf("expected 0 allocs/op for c.Success(string), got %v", allocsSucc)
 	}
 
-	// Verify 0 allocs/op on a ~10 KB payload (4096 < len < 16384), even under -race
+	// Verify 0 allocs/op on a ~45 KB payload (32768 < len < 65536), even under -race
 	// (where Go's sync.Pool randomly drops 25% of Put calls).
-	largeUsers := make([]apiUser, 80)
+	largeUsers := make([]apiUser, 320)
 	for i := range largeUsers {
 		largeUsers[i] = *u
 	}
-	preBuf := make([]byte, 0, 16384)
+	preBuf := make([]byte, 0, 65536)
 	out0, _ := AppendJSON(preBuf[:0], &largeUsers)
-	if len(out0) <= 4096 || len(out0) >= 16384 {
-		t.Fatalf("expected payload between 4KB and 16KB, got %d bytes", len(out0))
+	if len(out0) <= 32768 || len(out0) >= 65536 {
+		t.Fatalf("expected payload between 32KB and 64KB, got %d bytes", len(out0))
 	}
 	if a := testing.AllocsPerRun(100, func() {
 		out, _ := AppendJSON(preBuf[:0], &largeUsers)
 		setContentLengthHeader(zw.hdr, len(out))
 	}); a != 0 {
-		t.Fatalf("expected 0 allocs/op for ~10KB AppendJSON + Content-Length (< 16384), got %v", a)
+		t.Fatalf("expected 0 allocs/op for ~45KB AppendJSON + Content-Length (< 65536), got %v", a)
 	}
 }
 
