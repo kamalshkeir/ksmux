@@ -68,6 +68,11 @@ type state struct {
 	docsPatterns        []*Route
 }
 
+var (
+	hstsDevHeader  = []string{"max-age=0; includeSubDomains"}
+	hstsProdHeader = []string{"max-age=15768000 ; includeSubDomains"}
+)
+
 // Router is a http.Handler which can be used to dispatch requests to different
 // handler functions via configurable routes
 type Router struct {
@@ -77,9 +82,17 @@ type Router struct {
 	RouterConfig    *RouterConfig
 	state           *state
 	trees           map[string]*node
+	treeGet         *node
+	treePost        *node
+	treePut         *node
+	treeDelete      *node
+	treePatch       *node
+	treeHead        *node
+	treeOptions     *node
 	middlewares     []func(http.Handler) http.Handler
 	proxies         *kmap.SafeMap[string, http.Handler]
 	paramsPool      sync.Pool
+	hstsHeader      []string
 	secure          bool
 	maxParams       uint16
 	sig             chan os.Signal
@@ -198,6 +211,14 @@ func New(config ...Config) *Router {
 		allrouters.Set(router.Config.Address, router)
 	} else if router.Config.Domain != "" {
 		allrouters.Set(router.Config.Domain, router)
+	}
+
+	if router.secure {
+		if os.Getenv("SSL_MODE") == "dev" {
+			router.hstsHeader = hstsDevHeader
+		} else {
+			router.hstsHeader = hstsProdHeader
+		}
 	}
 
 	router.proxies = kmap.New[string, http.Handler]()
@@ -577,6 +598,22 @@ func (r *Router) Handle(method, path string, handler Handler, origines ...string
 	if root == nil {
 		root = new(node)
 		r.trees[method] = root
+		switch method {
+		case http.MethodGet:
+			r.treeGet = root
+		case http.MethodPost:
+			r.treePost = root
+		case http.MethodPut:
+			r.treePut = root
+		case http.MethodDelete:
+			r.treeDelete = root
+		case http.MethodPatch:
+			r.treePatch = root
+		case http.MethodHead:
+			r.treeHead = root
+		case http.MethodOptions:
+			r.treeOptions = root
+		}
 
 		r.RouterConfig.globalAllowed = r.allowed("*", "")
 	}
@@ -731,6 +768,27 @@ func originAllowed(allowed, origin string) bool {
 	return false
 }
 
+func (r *Router) methodTree(method string) *node {
+	switch method {
+	case http.MethodGet:
+		return r.treeGet
+	case http.MethodPost:
+		return r.treePost
+	case http.MethodPut:
+		return r.treePut
+	case http.MethodDelete:
+		return r.treeDelete
+	case http.MethodPatch:
+		return r.treePatch
+	case http.MethodHead:
+		return r.treeHead
+	case http.MethodOptions:
+		return r.treeOptions
+	default:
+		return r.trees[method]
+	}
+}
+
 // ServeHTTP makes the router implement the http.Handler interface.
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if r.RouterConfig.PanicHandler != nil {
@@ -738,19 +796,15 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 
 	if r.secure {
-		if v := os.Getenv("SSL_MODE"); v != "" && v == "dev" {
-			w.Header().Set("Strict-Transport-Security", "max-age=0; includeSubDomains")
-		} else {
-			w.Header().Set("Strict-Transport-Security", "max-age=15768000 ; includeSubDomains")
-		}
+		w.Header()["Strict-Transport-Security"] = r.hstsHeader
 	}
 
 	path := req.URL.Path
-	hasTrailingSlash := len(path) > 1 && path[len(path)-1] == '/'
 
-	if root := r.trees[req.Method]; root != nil {
+	if root := r.methodTree(req.Method); root != nil {
 		if handler, ps, _, origines := root.getHandler(path, r.getParams); handler != nil {
-			if r.state.corsEnabled.Load() && origines != "" && !strings.Contains(origines, "*") && !originAllowed(origines, req.Header.Get("Origin")) {
+			if origines != "" && r.state.corsEnabled.Load() && !strings.Contains(origines, "*") && !originAllowed(origines, req.Header.Get("Origin")) {
+				r.putParams(ps)
 				http.Error(w,
 					http.StatusText(http.StatusForbidden),
 					http.StatusForbidden,
@@ -762,21 +816,19 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			c.Request = req
 			// The Context owns its Params for the whole request: assign in both
 			// branches so a recycled Context can never expose another request's
-			// params, then release everything in a single defer so the cleanup
-			// also runs when a handler panics.
+			// params. If handler panics, c and ps are simply abandoned to GC
+			// rather than recycled, avoiding defer overhead on every request.
 			if ps != nil {
 				c.Params = *ps
 			} else {
 				c.Params = c.Params[:0]
 			}
-			defer func() {
-				r.putParams(ps)
-				c.reset()
-				contextPool.Put(c)
-			}()
 			handler(c)
+			r.putParams(ps)
+			c.reset()
+			contextPool.Put(c)
 			return
-		} else if r.RouterConfig.RedirectTrailingSlash && hasTrailingSlash {
+		} else if r.RouterConfig.RedirectTrailingSlash && len(path) > 1 && path[len(path)-1] == '/' {
 			// Try without trailing slash
 			pathWithoutSlash := path[:len(path)-1]
 			if handler, _, _, _ := root.getHandler(pathWithoutSlash, nil); handler != nil {

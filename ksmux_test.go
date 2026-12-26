@@ -647,3 +647,77 @@ func TestCORSWildcard(t *testing.T) {
 	}
 }
 
+func BenchmarkRouterServeHTTP_Static(b *testing.B) {
+	r := New()
+	r.Get("/health", func(c *Context) {})
+	r.Get("/users/:id", func(c *Context) {})
+	r.Post("/users", func(c *Context) {})
+
+	req, _ := http.NewRequest(http.MethodGet, "/health", nil)
+	zw := &zeroAllocResponseWriter{hdr: make(http.Header, 4)}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		r.ServeHTTP(zw, req)
+	}
+}
+
+func BenchmarkRouterServeHTTP_1Param(b *testing.B) {
+	r := New()
+	r.Get("/health", func(c *Context) {})
+	r.Get("/users/:id", func(c *Context) {
+		_ = c.Param("id")
+	})
+
+	req, _ := http.NewRequest(http.MethodGet, "/users/42", nil)
+	zw := &zeroAllocResponseWriter{hdr: make(http.Header, 4)}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		r.ServeHTTP(zw, req)
+	}
+}
+
+func BenchmarkRouterServeHTTP_1Param_Parallel(b *testing.B) {
+	r := New()
+	r.Get("/health", func(c *Context) {})
+	r.Get("/users/:id", func(c *Context) {
+		_ = c.Param("id")
+	})
+
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		req, _ := http.NewRequest(http.MethodGet, "/users/42", nil)
+		zw := &zeroAllocResponseWriter{hdr: make(http.Header, 4)}
+		for pb.Next() {
+			r.ServeHTTP(zw, req)
+		}
+	})
+}
+
+func BenchmarkRouterServeHTTP_JSON_1Param(b *testing.B) {
+	type jsonResp struct {
+		ID     string `json:"id"`
+		Name   string `json:"name"`
+		Active bool   `json:"active"`
+	}
+	r := New()
+	r.Get("/json/:id", func(c *Context) {
+		c.Json(jsonResp{
+			ID:     c.Param("id"),
+			Name:   "kamal",
+			Active: true,
+		})
+	})
+
+	req, _ := http.NewRequest(http.MethodGet, "/json/42", nil)
+	zw := &zeroAllocResponseWriter{hdr: make(http.Header, 4)}
+	r.ServeHTTP(zw, req)
+
+	b.ReportAllocs()
+	for b.Loop() {
+		r.ServeHTTP(zw, req)
+	}
+}
+
+
